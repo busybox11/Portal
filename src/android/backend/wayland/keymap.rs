@@ -22,6 +22,9 @@ pub fn key_event_to_scancode(event: &KeyEvent) -> Option<u32> {
         }
         return Some(hardware_code);
     }
+    if (1..=crate::core::android_input::MAX_EVDEV_SCANCODE).contains(&hardware_code) {
+        return Some(hardware_code);
+    }
     physicalkey_to_scancode(event.physical_key)
 }
 
