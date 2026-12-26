@@ -670,9 +670,11 @@ fn fake_drm_binds(files: &std::path::Path) -> Vec<crate::core::runtime::BindMoun
     match drm_nodes::build_fake_drm_tree(&files.join("fake-drm"), rdev) {
         Ok(tree) => {
             log::info!(
-                "anland.drm-nodes fake render node for kgsl {}:{}",
+                "anland.drm-nodes fake render node for kgsl {}:{} (canonical={:?}, char_node_bind={:?})",
                 tree.major,
-                tree.minor
+                tree.minor,
+                tree.canonical_device_dir,
+                tree.char_node_bind.as_ref().map(|(_, g)| g),
             );
             tree.pairs()
                 .into_iter()

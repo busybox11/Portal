@@ -100,6 +100,13 @@ pub struct FakeDrmBinds {
     pub class_dir: PathBuf,
     /// Guest path `/sys/dev/char/M:m/device` resolves to, when readable.
     pub canonical_device_dir: Option<PathBuf>,
+    /// Optional `(host_dir, guest_target)` overlay replacing a char-device
+    /// sysfs node when the host's `/sys/dev/char/M:m/device` symlink (or its
+    /// `subsystem`) is SELinux-denied. When `Some`, `pairs()` omits the
+    /// `/sys/dev/char/M:m/device/{uevent,drm}` child binds so tawcroot follows
+    /// the real `/sys/dev/char/M:m` symlink into `guest_target` (or routes
+    /// `/sys/dev/char/M:m` directly when even that link is unreadable).
+    pub char_node_bind: Option<(PathBuf, PathBuf)>,
     pub major: u32,
     pub minor: u32,
 }
@@ -107,19 +114,27 @@ pub struct FakeDrmBinds {
 impl FakeDrmBinds {
     /// `(host path, guest path)` pairs in bind order.
     pub fn pairs(&self) -> Vec<(PathBuf, PathBuf)> {
-        let device_dir = guest_sysfs_device_dir(self.major, self.minor);
-        let mut pairs = vec![
-            (self.dri_dir.clone(), PathBuf::from("/dev/dri")),
-            (
-                self.uevent_file.clone(),
-                PathBuf::from(format!("{device_dir}/uevent")),
-            ),
-            (
-                self.drm_dir.clone(),
-                PathBuf::from(format!("{device_dir}/drm")),
-            ),
-            (self.class_dir.clone(), PathBuf::from("/sys/class/drm")),
-        ];
+        let mut pairs = if let Some((host_char, guest_char)) = &self.char_node_bind {
+            vec![
+                (self.dri_dir.clone(), PathBuf::from("/dev/dri")),
+                (self.class_dir.clone(), PathBuf::from("/sys/class/drm")),
+                (host_char.clone(), guest_char.clone()),
+            ]
+        } else {
+            let device_dir = guest_sysfs_device_dir(self.major, self.minor);
+            vec![
+                (self.dri_dir.clone(), PathBuf::from("/dev/dri")),
+                (
+                    self.uevent_file.clone(),
+                    PathBuf::from(format!("{device_dir}/uevent")),
+                ),
+                (
+                    self.drm_dir.clone(),
+                    PathBuf::from(format!("{device_dir}/drm")),
+                ),
+                (self.class_dir.clone(), PathBuf::from("/sys/class/drm")),
+            ]
+        };
         if let Some(canonical) = &self.canonical_device_dir {
             pairs.push((self.uevent_file.clone(), canonical.join("uevent")));
             pairs.push((self.drm_dir.clone(), canonical.join("drm")));
@@ -128,22 +143,101 @@ impl FakeDrmBinds {
     }
 }
 
+/// Lexically resolve the `/sys/dev/char/M:m` symlink target without touching
+/// the target directory (which may be SELinux-denied on newer Android builds).
+#[cfg(unix)]
+pub fn char_device_target(sys: &Path, major: u32, minor: u32) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    let link = std::fs::read_link(sys.join(format!("dev/char/{major}:{minor}"))).ok()?;
+    let mut parts: Vec<&OsStr> = if link.is_absolute() {
+        Vec::new()
+    } else {
+        vec![OsStr::new("sys"), OsStr::new("dev"), OsStr::new("char")]
+    };
+    for component in link.components() {
+        match component {
+            Component::RootDir => parts.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Normal(name) => parts.push(name),
+            Component::Prefix(_) => return None,
+        }
+    }
+    if parts.len() < 2 || parts[0] != OsStr::new("sys") {
+        return None;
+    }
+    let mut resolved = PathBuf::from("/");
+    for part in parts {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+#[cfg(unix)]
+fn has_readable_platform_subsystem(sys: &Path, guest_dir: &Path) -> bool {
+    let Ok(rel) = guest_dir.strip_prefix("/sys") else {
+        return false;
+    };
+    std::fs::read_link(sys.join(rel).join("subsystem"))
+        .is_ok_and(|target| target.ends_with(Path::new("bus/platform")))
+}
+
 /// Where `/sys/dev/char/M:m/device` leads under the sysfs mounted at
 /// `sys` (`/sys` on the device), as a `/sys/...` path; `None` when it cannot
 /// be resolved or is the same directory.
 #[cfg(unix)]
 pub fn canonical_device_dir(sys: &Path, major: u32, minor: u32) -> Option<PathBuf> {
     let link = sys.join(format!("dev/char/{major}:{minor}/device"));
-    let real = std::fs::canonicalize(&link).ok()?;
-    let sys = std::fs::canonicalize(sys).ok()?;
-    let canonical = Path::new("/sys").join(real.strip_prefix(&sys).ok()?);
-    (canonical != Path::new(&guest_sysfs_device_dir(major, minor))).then_some(canonical)
+    if let (Ok(real), Ok(sys_real)) = (std::fs::canonicalize(&link), std::fs::canonicalize(sys)) {
+        if let Ok(rel) = real.strip_prefix(&sys_real) {
+            let canonical = Path::new("/sys").join(rel);
+            if canonical != Path::new(&guest_sysfs_device_dir(major, minor)) {
+                return Some(canonical);
+            }
+            return None;
+        }
+    }
+
+    // Fallback when `/sys/dev/char/M:m/device` is unreadable (e.g. Android 17
+    // `vendor_sysfs_kgsl` SELinux policy): walk strict ancestors of the
+    // readable `/sys/dev/char/M:m` symlink target to find the platform device.
+    let target = char_device_target(sys, major, minor)?;
+    let mut cur = target.parent();
+    for _ in 0..6 {
+        let Some(anc) = cur else {
+            break;
+        };
+        if !anc.starts_with("/sys/devices") || anc == Path::new("/sys/devices") {
+            break;
+        }
+        if has_readable_platform_subsystem(sys, anc) {
+            return Some(anc.to_path_buf());
+        }
+        cur = anc.parent();
+    }
+    None
 }
 
 /// Build (or refresh) the fake tree under `base` for a kgsl node with the
 /// given `dev_t`. Idempotent; only writes what differs.
 #[cfg(unix)]
 pub fn build_fake_drm_tree(base: &Path, kgsl_rdev: u64) -> std::io::Result<FakeDrmBinds> {
+    build_fake_drm_tree_with_sys(base, Path::new("/sys"), kgsl_rdev)
+}
+
+/// Build (or refresh) the fake tree under `base`, probing sysfs mounted at
+/// `sys`. Separated from [`build_fake_drm_tree`] so tests can simulate
+/// SELinux-blocked sysfs layouts.
+#[cfg(unix)]
+pub fn build_fake_drm_tree_with_sys(
+    base: &Path,
+    sys: &Path,
+    kgsl_rdev: u64,
+) -> std::io::Result<FakeDrmBinds> {
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -162,8 +256,8 @@ pub fn build_fake_drm_tree(base: &Path, kgsl_rdev: u64) -> std::io::Result<FakeD
         fs::create_dir_all(parent)?;
     }
 
-    let ensure_link = |target: &str, link: &Path| -> std::io::Result<()> {
-        if fs::read_link(link).ok().as_deref() != Some(Path::new(target)) {
+    let ensure_link = |target: &Path, link: &Path| -> std::io::Result<()> {
+        if fs::read_link(link).ok().as_deref() != Some(target) {
             let _ = fs::remove_file(link);
             symlink(target, link)?;
         }
@@ -176,28 +270,74 @@ pub fn build_fake_drm_tree(base: &Path, kgsl_rdev: u64) -> std::io::Result<FakeD
         Ok(())
     };
 
-    ensure_link(KGSL_DEVICE, &dri_dir.join(RENDER_NODE_NAME))?;
+    let dev_num_text = format!("{major}:{minor}\n");
+    let node_uevent = class_uevent(major, minor);
+    ensure_link(Path::new(KGSL_DEVICE), &dri_dir.join(RENDER_NODE_NAME))?;
     ensure_file(&uevent_file, fake_uevent())?;
     let class_path = format!("/sys/class/drm/{RENDER_NODE_NAME}");
-    ensure_link(&class_path, &drm_dir.join(RENDER_NODE_NAME))?;
+    ensure_link(Path::new(&class_path), &drm_dir.join(RENDER_NODE_NAME))?;
     ensure_file(&class_dir.join("version"), "drm 1.1.0 20060810\n")?;
-    ensure_file(&class_node.join("uevent"), &class_uevent(major, minor))?;
-    ensure_file(&class_node.join("dev"), &format!("{major}:{minor}\n"))?;
-    ensure_link("/sys/class/drm", &class_node.join("subsystem"))?;
+    ensure_file(&class_node.join("uevent"), &node_uevent)?;
+    ensure_file(&class_node.join("dev"), &dev_num_text)?;
+    ensure_link(Path::new("/sys/class/drm"), &class_node.join("subsystem"))?;
     ensure_link(
-        &guest_sysfs_device_dir(major, minor),
+        Path::new(&guest_sysfs_device_dir(major, minor)),
         &class_node.join("device"),
     )?;
     if !busy_file.is_file() {
         fs::write(&busy_file, "0\n")?;
     }
 
+    let direct_device_dir = sys.join(format!("dev/char/{major}:{minor}/device"));
+    let direct_device_ok = fs::canonicalize(&direct_device_dir).is_ok()
+        && fs::read_link(direct_device_dir.join("subsystem")).is_ok();
+    let canonical = canonical_device_dir(sys, major, minor);
+
+    let char_node_bind = if direct_device_ok {
+        None
+    } else {
+        let char_target = char_device_target(sys, major, minor);
+        match (char_target.as_ref(), canonical.as_ref()) {
+            (Some(target), Some(canon)) if has_readable_platform_subsystem(sys, canon) => {
+                let char_node_dir = sysfs_dir.join("char-node");
+                fs::create_dir_all(&char_node_dir)?;
+                ensure_file(&char_node_dir.join("dev"), &dev_num_text)?;
+                ensure_file(&char_node_dir.join("uevent"), &node_uevent)?;
+                ensure_link(
+                    Path::new("/sys/class/drm"),
+                    &char_node_dir.join("subsystem"),
+                )?;
+                ensure_link(canon, &char_node_dir.join("device"))?;
+                Some((char_node_dir, target.clone()))
+            }
+            _ => {
+                let fallback_dir = sysfs_dir.join("char-node-fallback");
+                let fallback_dev = fallback_dir.join("device");
+                let fallback_drm = fallback_dev.join("drm");
+                fs::create_dir_all(&fallback_drm)?;
+                ensure_file(&fallback_dir.join("dev"), &dev_num_text)?;
+                ensure_file(&fallback_dir.join("uevent"), &node_uevent)?;
+                ensure_link(Path::new("/sys/class/drm"), &fallback_dir.join("subsystem"))?;
+                ensure_file(&fallback_dev.join("uevent"), fake_uevent())?;
+                ensure_link(
+                    Path::new("/sys/bus/platform"),
+                    &fallback_dev.join("subsystem"),
+                )?;
+                ensure_link(Path::new(&class_path), &fallback_drm.join(RENDER_NODE_NAME))?;
+                let guest_target = char_target
+                    .unwrap_or_else(|| PathBuf::from(format!("/sys/dev/char/{major}:{minor}")));
+                Some((fallback_dir, guest_target))
+            }
+        }
+    };
+
     Ok(FakeDrmBinds {
         dri_dir,
         uevent_file,
         drm_dir,
         class_dir,
-        canonical_device_dir: canonical_device_dir(Path::new("/sys"), major, minor),
+        canonical_device_dir: canonical,
+        char_node_bind,
         major,
         minor,
     })
@@ -242,6 +382,7 @@ mod tests {
             drm_dir: PathBuf::from("/h/sysfs/drm"),
             class_dir: PathBuf::from("/h/sysfs/class-drm"),
             canonical_device_dir: None,
+            char_node_bind: None,
             major: 456,
             minor: 0,
         };
@@ -264,6 +405,7 @@ mod tests {
             drm_dir: PathBuf::from("/h/sysfs/drm"),
             class_dir: PathBuf::from("/h/sysfs/class-drm"),
             canonical_device_dir: Some(PathBuf::from("/sys/devices/platform/soc/gpu")),
+            char_node_bind: None,
             major: 456,
             minor: 0,
         };
@@ -358,6 +500,163 @@ mod tests {
         assert_eq!(
             std::fs::read_link(class_node.join("device")).unwrap(),
             PathBuf::from("/sys/dev/char/456:0/device")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accessible_host_sysfs_keeps_legacy_bind_layout() {
+        use std::os::unix::fs::symlink;
+
+        let sys_temp = tempfile::tempdir().unwrap();
+        let base_temp = tempfile::tempdir().unwrap();
+        let sys = sys_temp.path();
+        let gpu_dir = sys.join("devices/platform/soc/gpu");
+        let kgsl_dir = gpu_dir.join("kgsl/kgsl-3d0");
+        std::fs::create_dir_all(&kgsl_dir).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        std::fs::create_dir_all(sys.join("bus/platform")).unwrap();
+        symlink(
+            "../../devices/platform/soc/gpu/kgsl/kgsl-3d0",
+            sys.join("dev/char/456:0"),
+        )
+        .unwrap();
+        symlink("../../../gpu", kgsl_dir.join("device")).unwrap();
+        symlink("../../../../bus/platform", gpu_dir.join("subsystem")).unwrap();
+
+        let tree = build_fake_drm_tree_with_sys(base_temp.path(), sys, 456u64 << 8).unwrap();
+        assert_eq!(tree.char_node_bind, None);
+        assert_eq!(
+            tree.canonical_device_dir,
+            Some(PathBuf::from("/sys/devices/platform/soc/gpu"))
+        );
+        let pairs = tree.pairs();
+        assert_eq!(pairs.len(), 6);
+        assert_eq!(pairs[0].1, PathBuf::from("/dev/dri"));
+        assert_eq!(
+            pairs[1].1,
+            PathBuf::from("/sys/dev/char/456:0/device/uevent")
+        );
+        assert_eq!(pairs[2].1, PathBuf::from("/sys/dev/char/456:0/device/drm"));
+        assert_eq!(pairs[3].1, PathBuf::from("/sys/class/drm"));
+        assert_eq!(
+            pairs[4].1,
+            PathBuf::from("/sys/devices/platform/soc/gpu/uevent")
+        );
+        assert_eq!(
+            pairs[5].1,
+            PathBuf::from("/sys/devices/platform/soc/gpu/drm")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_kgsl_device_link_uses_char_node_overlay_and_discovers_canonical_dir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let sys_temp = tempfile::tempdir().unwrap();
+        let base_temp = tempfile::tempdir().unwrap();
+        let sys = sys_temp.path();
+        let gpu_dir = sys.join("devices/platform/soc/3d00000.qcom,kgsl-3d0");
+        let kgsl_dir = gpu_dir.join("kgsl/kgsl-3d0");
+        std::fs::create_dir_all(&kgsl_dir).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        std::fs::create_dir_all(sys.join("bus/platform")).unwrap();
+        symlink(
+            "../../devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl/kgsl-3d0",
+            sys.join("dev/char/478:0"),
+        )
+        .unwrap();
+        symlink("../../..", kgsl_dir.join("device")).unwrap();
+        symlink("../../../../bus/platform", gpu_dir.join("subsystem")).unwrap();
+
+        let _restore = RestoreMode(kgsl_dir.clone());
+        std::fs::set_permissions(&kgsl_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let expected_canon = PathBuf::from("/sys/devices/platform/soc/3d00000.qcom,kgsl-3d0");
+        let expected_char_target = expected_canon.join("kgsl/kgsl-3d0");
+        assert_eq!(
+            canonical_device_dir(sys, 478, 0),
+            Some(expected_canon.clone())
+        );
+
+        let rdev = 478u64 << 8;
+        let first = build_fake_drm_tree_with_sys(base_temp.path(), sys, rdev).unwrap();
+        let second = build_fake_drm_tree_with_sys(base_temp.path(), sys, rdev).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.canonical_device_dir, Some(expected_canon.clone()));
+        let expected_char_host = base_temp.path().join("sysfs/char-node");
+        assert_eq!(
+            first.char_node_bind,
+            Some((expected_char_host.clone(), expected_char_target.clone()))
+        );
+        assert_eq!(
+            std::fs::read_link(expected_char_host.join("device")).unwrap(),
+            expected_canon
+        );
+        assert_eq!(
+            std::fs::read_link(expected_char_host.join("subsystem")).unwrap(),
+            PathBuf::from("/sys/class/drm")
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected_char_host.join("dev")).unwrap(),
+            "478:0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected_char_host.join("uevent")).unwrap(),
+            class_uevent(478, 0)
+        );
+
+        let pairs = first.pairs();
+        assert_eq!(pairs.len(), 5);
+        assert!(pairs
+            .iter()
+            .all(|(_, guest)| !guest.starts_with("/sys/dev/char/478:0")));
+        assert_eq!(pairs[0].1, PathBuf::from("/dev/dri"));
+        assert_eq!(pairs[1].1, PathBuf::from("/sys/class/drm"));
+        assert_eq!(pairs[2], (expected_char_host, expected_char_target));
+        assert_eq!(pairs[3].1, expected_canon.join("uevent"));
+        assert_eq!(pairs[4].1, expected_canon.join("drm"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_char_node_falls_back_to_self_contained_overlay() {
+        let sys_temp = tempfile::tempdir().unwrap();
+        let base_temp = tempfile::tempdir().unwrap();
+        let rdev = 478u64 << 8;
+
+        let tree = build_fake_drm_tree_with_sys(base_temp.path(), sys_temp.path(), rdev).unwrap();
+        let expected_host = base_temp.path().join("sysfs/char-node-fallback");
+        assert_eq!(tree.canonical_device_dir, None);
+        assert_eq!(
+            tree.char_node_bind,
+            Some((expected_host.clone(), PathBuf::from("/sys/dev/char/478:0")))
+        );
+        assert_eq!(
+            std::fs::read_link(expected_host.join("device/subsystem")).unwrap(),
+            PathBuf::from("/sys/bus/platform")
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected_host.join("device/uevent")).unwrap(),
+            fake_uevent()
+        );
+        assert_eq!(
+            std::fs::read_link(expected_host.join("device/drm/renderD128")).unwrap(),
+            PathBuf::from("/sys/class/drm/renderD128")
+        );
+        let pairs = tree.pairs();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(
+            pairs[2],
+            (expected_host, PathBuf::from("/sys/dev/char/478:0"))
         );
     }
 
