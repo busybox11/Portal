@@ -9,6 +9,29 @@
 pub const BUTTON_BACK_EVDEV: u32 = 0x113;
 /// Linux evdev code for a mouse's forward thumb button (`BTN_EXTRA`); see [`BUTTON_BACK_EVDEV`].
 pub const BUTTON_FORWARD_EVDEV: u32 = 0x114;
+/// Upper bound of Linux evdev key codes (`KEY_MAX` in `input-event-codes.h`).
+pub const MAX_EVDEV_SCANCODE: u32 = 0x2ff;
+const ANDROID_KEYCODE_BACK: u32 = 4;
+const EVDEV_KEY_ESC: u32 = 1;
+
+/// Resolve an Android `(key_code, scan_code)` pair to a Linux evdev key code.
+///
+/// Hardware keyboards carry their physical evdev `scan_code` directly, before
+/// Android applies its own layout mapping to `key_code`. Preferring `scan_code`
+/// avoids double-mapping non-US layouts (for example AZERTY in both Android
+/// and the guest). Hardware Back keys (`KEYCODE_BACK` with a non-zero
+/// `scan_code`) still map to `KEY_ESC`; `key_code` fallback is used only when
+/// `scan_code` is zero or out of range.
+pub fn android_key_to_scancode(key_code: i32, scan_code: i32) -> Option<u32> {
+    let key_code = u32::try_from(key_code).unwrap_or(0);
+    let hardware = u32::try_from(scan_code)
+        .ok()
+        .filter(|&code| (1..=MAX_EVDEV_SCANCODE).contains(&code));
+    if key_code == ANDROID_KEYCODE_BACK && hardware.is_some() {
+        return Some(EVDEV_KEY_ESC);
+    }
+    hardware.or_else(|| android_keycode_to_scancode(key_code))
+}
 
 /// Translate Android's stable `KeyEvent.KEYCODE_*` values to Linux evdev scan codes.
 ///
@@ -220,6 +243,23 @@ mod tests {
         assert_eq!(android_keycode_to_scancode(141), Some(87));
         assert_eq!(android_keycode_to_scancode(142), Some(88));
         assert_eq!(android_keycode_to_scancode(999), None);
+    }
+
+    #[test]
+    fn prefers_hardware_scancode_over_layout_mapped_android_keycode() {
+        // AZERTY physical A (evdev 16) arrives as KEYCODE_A (29).
+        assert_eq!(android_key_to_scancode(29, 16), Some(16));
+        // AZERTY physical M (evdev 39) arrives as KEYCODE_M (41).
+        assert_eq!(android_key_to_scancode(41, 39), Some(39));
+        // AZERTY physical Z (evdev 17) arrives as KEYCODE_Z (54).
+        assert_eq!(android_key_to_scancode(54, 17), Some(17));
+        // Hardware Back/Esc key maps to KEY_ESC.
+        assert_eq!(android_key_to_scancode(4, 158), Some(1));
+        // Virtual / zero / negative / out-of-range scan codes fall back to keycode.
+        assert_eq!(android_key_to_scancode(29, 0), Some(30));
+        assert_eq!(android_key_to_scancode(29, -1), Some(30));
+        assert_eq!(android_key_to_scancode(29, 0x300), Some(30));
+        assert_eq!(android_key_to_scancode(999, 0), None);
     }
 
     #[test]

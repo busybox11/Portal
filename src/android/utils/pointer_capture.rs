@@ -26,7 +26,7 @@ use winit::platform::android::activity::AndroidApp;
 use crate::android::accessibility::{event_loop_proxy, AppUserEvent};
 use crate::android::anland::AnlandPointerSink;
 use crate::android::function_keys::FunctionKeys;
-use crate::core::android_input::android_keycode_to_scancode;
+use crate::core::android_input::android_key_to_scancode;
 use crate::core::touchpad::{pixels_per_point, FingerMotion};
 
 fn app_slot() -> &'static Mutex<Option<AndroidApp>> {
@@ -411,8 +411,7 @@ pub extern "system" fn Java_app_polarbear_DesktopControlActivity_nativeControlKe
     meta_state: jint,
     pressed: jboolean,
 ) {
-    let scancode = android_keycode_to_scancode(keycode.max(0) as u32)
-        .or_else(|| (1..=0x2ff).contains(&scan_code).then_some(scan_code as u32));
+    let scancode = android_key_to_scancode(keycode, scan_code);
     let down = pressed != 0;
     let state = if down {
         ElementState::Pressed

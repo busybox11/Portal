@@ -7,7 +7,7 @@ use crate::android::anland::AnlandKeySink;
 use crate::android::function_keys::FunctionKeys;
 use crate::android::typing;
 use crate::android::utils::pointer_capture::ProjectedPointer;
-use crate::core::android_input::android_keycode_to_scancode;
+use crate::core::android_input::android_key_to_scancode;
 use jni::{
     objects::JObject,
     sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE},
@@ -90,8 +90,6 @@ const KEYCODE_WAKEUP: jint = 224;
 const KEYCODE_KEYBOARD_BACKLIGHT_DOWN: jint = 305;
 const KEYCODE_KEYBOARD_BACKLIGHT_UP: jint = 306;
 const KEYCODE_KEYBOARD_BACKLIGHT_TOGGLE: jint = 307;
-const KEYCODE_BACK: jint = 4;
-const EVDEV_KEY_ESC: u32 = 1;
 
 fn bridge() -> &'static Mutex<AccessibilityBridgeState> {
     ACCESSIBILITY_BRIDGE.get_or_init(|| Mutex::new(AccessibilityBridgeState::default()))
@@ -306,21 +304,13 @@ fn enqueue_key_event(
     // Android's AccessibilityService legitimately reports scanCode == 0 for virtual and
     // Bluetooth keyboards. Do not inject evdev code 0 (it is not a real key); use Android's
     // stable key-code table as a fallback so those keyboards still reach the Wayland seat.
-    let scancode = if key_code == KEYCODE_BACK && scan_code > 0 {
-        // A hardware Back key sits where Esc belongs (the OnePlus Pad 3
-        // Keyboard's Esc sends KEY_BACK), as in keymap::key_event_to_scancode.
-        // Forwarded raw it reached the guest as a browser Back key, so games
-        // never saw Esc and Chrome's hold-Esc fullscreen exit never fired.
-        EVDEV_KEY_ESC
-    } else if scan_code > 0 {
-        scan_code as u32
-    } else if let Some(scancode) = android_keycode_to_scancode(key_code.max(0) as u32) {
-        log::debug!("Accessibility keycode {key_code} had no scan code; using evdev {scancode}");
-        scancode
-    } else {
+    let Some(scancode) = android_key_to_scancode(key_code, scan_code) else {
         log::debug!("Dropping accessibility keycode {key_code} with no scan-code mapping");
         return false;
     };
+    if scan_code <= 0 {
+        log::debug!("Accessibility keycode {key_code} had no scan code; using evdev {scancode}");
+    }
 
     if state == ElementState::Pressed && !typing::is_modifier(scancode) {
         typing::caret_may_move();
