@@ -42,12 +42,14 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.ShortcutManager
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.hardware.input.InputManager
 import android.media.audiofx.AudioEffect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
@@ -156,6 +158,7 @@ open class PortalActivity : GameActivity() {
         SessionEnds.read(this)
         val preferences = getPreferences(MODE_PRIVATE)
         androidCursorHidden = preferences.getBoolean(PREF_HIDE_ANDROID_CURSOR, true)
+        rawTouchpadCapture = preferences.getBoolean(PREF_RAW_TOUCHPAD_CAPTURE, true)
         useAndroidScreenTimeout = preferences.getBoolean(PREF_USE_ANDROID_SCREEN_TIMEOUT, true)
         usePortalKeyboard = preferences.getBoolean(PREF_USE_PORTAL_KEYBOARD, false)
         SessionControls.replaceAndroidKeyboard = usePortalKeyboard
@@ -208,7 +211,12 @@ open class PortalActivity : GameActivity() {
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
             val code = if (event.keyCode == KeyEvent.KEYCODE_BACK) 0x113 else 0x114
-            nativeCapturedButton(code, event.action == KeyEvent.ACTION_DOWN, event.eventTime * 1_000_000L)
+            capturedTimeNs = event.eventTime * 1_000_000L
+            try {
+                dispatchCapturedButton(code, event.action == KeyEvent.ACTION_DOWN)
+            } finally {
+                capturedTimeNs = 0L
+            }
         }
         return true
     }
@@ -322,9 +330,16 @@ open class PortalActivity : GameActivity() {
     /** The phone's touchpad page is on screen, with its own Control desktop. */
     internal val showsPresentedPad: Boolean get() = onScreen && presentedPad != null
 
+    private val touchpadDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = applyPointerCapture()
+        override fun onInputDeviceRemoved(deviceId: Int) = applyPointerCapture()
+        override fun onInputDeviceChanged(deviceId: Int) = applyPointerCapture()
+    }
+
     override fun onStart() {
         super.onStart()
         onScreen = true
+        getSystemService(InputManager::class.java)?.registerInputDeviceListener(touchpadDeviceListener, refreshHandler)
         KeyboardAccessibilityService.setPortalVisible(true)
         DesktopSleep.returning(this)
         SessionService.sync(this)
@@ -333,9 +348,12 @@ open class PortalActivity : GameActivity() {
         DesktopWake.visibilityChanged(this)
         DesktopBridge.clearNotifications(this)
         DesktopControlActivity.displayChanged()
+        applyPointerCapture()
     }
 
     override fun onStop() {
+        getSystemService(InputManager::class.java)?.unregisterInputDeviceListener(touchpadDeviceListener)
+        refreshHandler.removeCallbacks(capturedTouchpadTimer)
         SetupService.setPortalVisible(this, false)
         super.onStop()
         onScreen = false
@@ -367,6 +385,7 @@ open class PortalActivity : GameActivity() {
         portalDisplays.refreshPermissions()
         DesktopControlActivity.displayChanged()
         LinuxPrinting.resumed(this)
+        applyPointerCapture()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -485,14 +504,76 @@ open class PortalActivity : GameActivity() {
 
     internal var pointerCaptureWanted = false
         private set
+    /**
+     * Android 17 (API 37) changed 0-arg requestPointerCapture() to relative
+     * mode (dropping pinch and continuous finger scroll) while its new
+     * POINTER_CAPTURE_MODE_ABSOLUTE emits downTime=0ns, which Android's own
+     * InputVerifier rejects once the touchpad has been used uncaptured.
+     * Use Android's uncaptured touchpad driver on API 37+.
+     */
+    internal val rawTouchpadCaptureSupported: Boolean = Build.VERSION.SDK_INT < 37
     // UI thread only. A synthetic release after capture loss must never
     // inherit a previous sample's time.
     private var capturedTimeNs = 0L
-    private val capturedPointer = CapturedDesktopPointer(
-        { dx, dy -> nativeCapturedMotion(dx, dy, capturedTimeNs) },
-        { code, down -> nativeCapturedButton(code, down, capturedTimeNs) },
-        { h, v -> nativeCapturedWheel(h, v, capturedTimeNs) },
+    private val capturedTouchpad = CapturedTouchpadGestures(
+        move = ::dispatchCapturedMotion,
+        button = ::dispatchCapturedButton,
+        scroll = { h, v, finished -> DesktopControlActivity.nativeControlFingerScroll(h, v, finished, capturedTimeNs) },
+        pinch = { phase, scale -> DesktopControlActivity.nativeControlPinch(phase.ordinal, scale, capturedTimeNs) },
+        motionSlopMm = 0.5f,
+        tapDrag = false,
     )
+    private val capturedTouchpadTimer = Runnable {
+        val now = SystemClock.uptimeMillis()
+        capturedTimeNs = now * 1_000_000L
+        try {
+            capturedTouchpad.timeout(now)
+        } finally {
+            capturedTimeNs = 0L
+            scheduleCapturedTouchpadTimer()
+        }
+    }
+    private val capturedPointer = CapturedDesktopPointer(
+        ::dispatchCapturedMotion,
+        ::dispatchCapturedButton,
+        ::dispatchCapturedWheel,
+        capturedTouchpad,
+    )
+
+    private fun dispatchCapturedMotion(dx: Float, dy: Float) {
+        if (pointerCaptureWanted) {
+            nativeCapturedMotion(dx, dy, capturedTimeNs)
+            return
+        }
+        val surface = desktopSurface() ?: return
+        if (surface.width > 1 && surface.height > 1) {
+            DesktopCursor.move(this, surface, dx, dy, capturedTimeNs)
+        }
+    }
+
+    private fun dispatchCapturedButton(code: Int, down: Boolean) {
+        if (pointerCaptureWanted) {
+            nativeCapturedButton(code, down, capturedTimeNs)
+        } else {
+            DesktopControlActivity.nativeControlButton(code, down, capturedTimeNs)
+        }
+    }
+
+    private fun dispatchCapturedWheel(h: Float, v: Float) {
+        if (pointerCaptureWanted) {
+            nativeCapturedWheel(h, v, capturedTimeNs)
+        } else {
+            DesktopControlActivity.nativeControlWheel(h, v, capturedTimeNs)
+        }
+    }
+
+    private fun scheduleCapturedTouchpadTimer() {
+        refreshHandler.removeCallbacks(capturedTouchpadTimer)
+        val deadline = capturedTouchpad.nextDeadline
+        if (window.decorView.hasPointerCapture() && deadline > 0L) {
+            refreshHandler.postDelayed(capturedTouchpadTimer, (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0L))
+        }
+    }
 
     internal fun moveLockedDesktopPointer(dx: Float, dy: Float, timeNs: Long) =
         nativeCapturedMotion(dx, dy, timeNs)
@@ -740,10 +821,19 @@ open class PortalActivity : GameActivity() {
         return Math.round(rate * 1000f)
     }
 
+    private fun hasPhysicalTouchpad(): Boolean = InputDevice.getDeviceIds().any { id ->
+        val device = InputDevice.getDevice(id) ?: return@any false
+        !device.isVirtual && device.isEnabled && device.supportsSource(InputDevice.SOURCE_TOUCHPAD)
+    }
+
+    private fun wantsPointerCapture(): Boolean =
+        pointerCaptureWanted ||
+            (rawTouchpadCaptureSupported && rawTouchpadCapture && ComposeOverlay.desktopIsReady() && hasPhysicalTouchpad())
+
     private fun applyPointerCapture() {
         if (presentation != null) return
         val view = window.decorView
-        if (pointerCaptureWanted && !SessionControls.blocksDesktopInput()) {
+        if (wantsPointerCapture() && !SessionControls.blocksDesktopInput()) {
             if (hasWindowFocus() && !view.hasPointerCapture()) view.requestPointerCapture()
         } else if (view.hasPointerCapture()) {
             view.releasePointerCapture()
@@ -757,6 +847,15 @@ open class PortalActivity : GameActivity() {
         androidCursorHidden = hidden
         getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_HIDE_ANDROID_CURSOR, hidden).apply()
         applyDesktopPointerIcon()
+    }
+
+    internal var rawTouchpadCapture by mutableStateOf(true)
+        private set
+
+    internal fun setRawTouchpadCaptureEnabled(enabled: Boolean) {
+        rawTouchpadCapture = enabled
+        getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_RAW_TOUCHPAD_CAPTURE, enabled).apply()
+        applyPointerCapture()
     }
 
     private val screenInhibition = ScreenInhibition { runOnUiThread(::applySleepRequests) }
@@ -881,14 +980,26 @@ open class PortalActivity : GameActivity() {
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
         super.onPointerCaptureChanged(hasCapture)
-        Log.i(TAG, "pointer capture=$hasCapture (wanted=$pointerCaptureWanted)")
-        if (!hasCapture) capturedPointer.releaseHeldButtons()
-        capturedPointer.reset()
+        Log.i(TAG, "pointer capture=$hasCapture (lock=$pointerCaptureWanted rawTouchpad=$rawTouchpadCapture)")
+        refreshHandler.removeCallbacks(capturedTouchpadTimer)
+        if (hasCapture) {
+            desktopSurface()?.let { if (it.width > 1 && it.height > 1) DesktopCursor.fit(it.width, it.height) }
+            capturedTouchpad.startCapture(SystemClock.uptimeMillis())
+            if (!pointerCaptureWanted) {
+                DesktopControlActivity.nativeControlMotion(DesktopCursor.x, DesktopCursor.y, 0L)
+            }
+        } else {
+            capturedPointer.releaseHeldButtons()
+            capturedPointer.reset()
+        }
     }
 
     /** Captured mouse/touchpad input goes straight to the Anland session. */
     private fun dispatchCaptured(event: MotionEvent): Boolean {
         if (presentation != null || DisplaySetup.isShowing() || !window.decorView.hasPointerCapture()) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            window.decorView.requestUnbufferedDispatch(event)
+        }
         capturedTimeNs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             event.eventTimeNanos
         } else event.eventTime * 1_000_000L
@@ -896,6 +1007,7 @@ open class PortalActivity : GameActivity() {
             capturedPointer.dispatch(event)
         } finally {
             capturedTimeNs = 0L
+            scheduleCapturedTouchpadTimer()
         }
     }
 
@@ -1190,6 +1302,7 @@ open class PortalActivity : GameActivity() {
     companion object {
         private const val TAG = "PortalActivity"
         private const val PREF_HIDE_ANDROID_CURSOR = "hide_android_cursor"
+        private const val PREF_RAW_TOUCHPAD_CAPTURE = "raw_touchpad_capture"
         private const val PREF_USE_ANDROID_SCREEN_TIMEOUT = "use_android_screen_timeout"
         private const val PREF_USE_PORTAL_KEYBOARD = "use_portal_keyboard"
         private const val PREF_FUNCTION_KEY_MODIFIER = "function_key_modifier"

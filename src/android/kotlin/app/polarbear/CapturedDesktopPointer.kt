@@ -14,10 +14,12 @@ internal class CapturedDesktopPointer(
     private var padY = Float.NaN
     // The guest sees one pointer even when several devices hold the same button.
     private val heldButtons = mutableMapOf<Int, MutableSet<Int>>()
+    private val remappedButtons = mutableMapOf<Pair<Int, Int>, Int>()
 
     fun reset() {
         // The control window releases its own combined set when a grab ends.
         heldButtons.clear()
+        remappedButtons.clear()
         resetMotion()
     }
 
@@ -36,6 +38,11 @@ internal class CapturedDesktopPointer(
     }
 
     fun releaseHeldButtons(deviceId: Int? = null) {
+        if (deviceId == null) {
+            remappedButtons.clear()
+        } else {
+            remappedButtons.keys.removeAll { it.first == deviceId }
+        }
         for (code in heldButtons.keys.toList()) releaseButton(code, deviceId)
     }
 
@@ -44,7 +51,15 @@ internal class CapturedDesktopPointer(
         if (!mouse && !event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val code = desktopButton(event.actionButton) ?: return true
+                val rawCode = desktopButton(event.actionButton) ?: return true
+                val key = event.deviceId to rawCode
+                val code = if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+                    val mapped = if (!mouse && rawCode == 0x110 && event.pointerCount >= 2) 0x111 else rawCode
+                    if (mapped != rawCode) remappedButtons[key] = mapped else remappedButtons.remove(key)
+                    mapped
+                } else {
+                    remappedButtons.remove(key) ?: rawCode
+                }
                 if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
                     val owners = heldButtons.getOrPut(code) { mutableSetOf() }
                     if (owners.add(event.deviceId) && owners.size == 1) {

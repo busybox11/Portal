@@ -21,10 +21,13 @@ internal class CapturedTouchpadGestures(
     scroll: (Float, Float, Boolean) -> Unit,
     pinch: (TouchpadGestures.PinchPhase, Float) -> Unit,
     private val screenUnitsPerMm: Float = 0f,
+    motionSlopMm: Float = if (screenUnitsPerMm > 0f) SCREEN_MOTION_SLOP_MM else TouchpadGestures.TAP_SLOP_MM,
+    tapDrag: Boolean = true,
 ) {
     private val gestures = TouchpadGestures(
         move, button, scroll, pinch,
-        motionSlopMm = if (screenUnitsPerMm > 0f) SCREEN_MOTION_SLOP_MM else TouchpadGestures.TAP_SLOP_MM,
+        motionSlopMm = motionSlopMm,
+        tapDrag = tapDrag,
     )
     // Null until a contact arrives: injected input (adb, accessibility) has device id -1.
     private var primaryDevice: Int? = null

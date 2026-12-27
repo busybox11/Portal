@@ -92,6 +92,16 @@ internal fun PortalSettingsContent(
                 palette = palette,
                 onChange = host::setHideAndroidCursor,
             )
+            if (host.rawTouchpadCaptureSupported) {
+                SettingsDivider(palette)
+                SettingsToggle(
+                    title = "Raw touchpad",
+                    subtitle = if (host.rawTouchpadCapture) "Bypasses Android palm rejection and acceleration" else "Uses Android's built-in touchpad driver",
+                    checked = host.rawTouchpadCapture,
+                    palette = palette,
+                    onChange = host::setRawTouchpadCaptureEnabled,
+                )
+            }
             SettingsDivider(palette)
             SettingsToggle(
                 title = "Android screen timeout",

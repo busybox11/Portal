@@ -173,6 +173,7 @@ object SessionControls {
     }
     fun desktopReadyChanged(ready: Boolean) {
         refreshDesktopTakesInput()
+        activity.get()?.overlayInputChanged()
         if (ready) activity.get()?.let(::finishPendingFiles)
     }
     fun focused() { activity.get()?.let(::finishPendingFiles) }

@@ -21,6 +21,7 @@ internal class TouchpadGestures(
     private val scroll: (Float, Float, Boolean) -> Unit,
     private val pinch: (PinchPhase, Float) -> Unit,
     private val motionSlopMm: Float = TAP_SLOP_MM,
+    private val tapDrag: Boolean = true,
 ) {
     enum class PinchPhase { Begin, Update, End, Cancel }
 
@@ -223,7 +224,12 @@ internal class TouchpadGestures(
             Tap.Dragging -> releaseTap()
             Tap.Held -> releaseTap()
             Tap.None -> when (click) {
-                PRIMARY -> holdTap(time)
+                PRIMARY -> if (tapDrag) {
+                    holdTap(time)
+                } else {
+                    button(PRIMARY, true)
+                    button(PRIMARY, false)
+                }
                 SECONDARY -> {
                     button(SECONDARY, true)
                     button(SECONDARY, false)
