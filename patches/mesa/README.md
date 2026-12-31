@@ -57,7 +57,7 @@ patches that no longer apply, and release as above.
 | 0003 | KGSL waits take milliseconds, Mesa passed nanoseconds. |
 | 0004 | A saved scissor lost its last row and column when windows shrank. |
 | 0005 | EGL found no render device through Portal's DRM shim. |
-| 0006 | Fast clears left coloured blocks on Adreno 8xx. |
+| 0006 | Fast clears left coloured blocks on Adreno 7xx and 8xx. |
 | 0007 | The explicit-sync heuristic turned the waits of 0001 off. |
 | 0008 | Two textures could share an id, which scrambled Firefox windows. |
 | 0009 | Adreno 825 reports another chip id through KGSL. |
