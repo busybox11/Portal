@@ -119,6 +119,14 @@ if [ -r /usr/local/lib/portal/qt-anim-rate.so ]; then
         *) export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}/usr/local/lib/portal/qt-anim-rate.so" ;;
     esac
 fi
+# Sanitize zero-length read/write buffer pointers for 39-bit VA Android ARM64
+# kernels (assets/guest-arm64/portal-zerolen-io.c); preserves POSIX fd checks.
+if [ -r /usr/local/lib/portal/portal-zerolen-io.so ]; then
+    case ":${LD_PRELOAD:-}:" in
+        *:/usr/local/lib/portal/portal-zerolen-io.so:*) ;;
+        *) export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}/usr/local/lib/portal/portal-zerolen-io.so" ;;
+    esac
+fi
 # Plasma builds most applets' popups in the first 20 seconds, opened or not.
 # Qt animations in a popup that was never shown don't end, so one of them (the
 # display switcher's) woke plasmashell on every frame for the whole session.
