@@ -11,6 +11,7 @@ APP = ROOT / "src/android/kotlin/app/polarbear"
 CACHE = Path.home() / ".gradle/caches/modules-2/files-2.1"
 # Each test's main class and the app sources it needs.
 TESTS = {
+    "app.polarbear.AndroidMediaTestKt": ("AndroidMediaState.kt",),
     "app.polarbear.CapsulePositionTestKt": (
         "CapsulePosition.kt", "UtilityMenuGeometry.kt", "UtilitySuggestion.kt"),
     "app.polarbear.DesktopKeyboardTestKt": ("DesktopKeyboardState.kt",),

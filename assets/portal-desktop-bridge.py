@@ -9,6 +9,7 @@ and the bytes of a picture, if one goes with it.
 To Android:   notify (id, app, title, body, critical, progress) and its icon
               closed (id)
               player (null, or what plays: title, artist, album, status, ...) and its art
+              android-media-command (id, command, position_ms for a seek)
               image, a picture copied in Linux
               apps (apps), those with a window open: see portal-open-apps
               linux-apps (apps, defaults), what is installed: see portal-app-catalog
@@ -20,6 +21,9 @@ To Android:   notify (id, app, title, body, critical, progress) and its icon
               wallpaper (key) and the picture
               print-data (job) and a piece of a PDF, then print (job, title, whole)
 From Android: media (command, and position_ms for a seek)
+              android-media-update (id, package, identity, status, metadata, ...) and optional art PNG
+              android-media-remove (id)
+              android-media-clear
               image, a picture copied in Android, always PNG
               open (address), a web page shared with Portal
               windows, asks for apps
@@ -68,6 +72,7 @@ NOTIFICATIONS = "org.freedesktop.Notifications"
 MPRIS = "org.mpris.MediaPlayer2"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER = MPRIS + ".Player"
+ANDROID_MPRIS_PREFIX = MPRIS + ".portal_android_"
 # Repeats another player rather than being one.
 PROXIES = (MPRIS + ".playerctld",)
 
@@ -321,7 +326,7 @@ class Players:
                                   self.Gio.DBusCallFlags.NO_AUTO_START, timeout, None).unpack()
 
     def added(self, name, owner):
-        if name in PROXIES:
+        if name in PROXIES or name.startswith(ANDROID_MPRIS_PREFIX):
             return
         try:
             properties, = self.call(owner, MPRIS_PATH, PROPERTIES, "GetAll",
@@ -628,6 +633,8 @@ def main():
         print(f"portal-desktop-bridge: the bus answers for the display itself: {error}", flush=True)
 
     runtime = os.environ["XDG_RUNTIME_DIR"]
+    from portal_android_media import AndroidPlayers
+    android_players = AndroidPlayers(session, link, runtime, Gio, GLib)
     pictures = Pictures(link, runtime)
     from portal_android_apps import AndroidApps
     from portal_app_catalog import Catalog
@@ -670,6 +677,22 @@ def main():
             message, picture = link.receive()
             if message.get("type") == "media":
                 GLib.idle_add(lambda message=message: players.command(message))
+            elif message.get("type") == "android-media-update":
+                def run_update(message=message, picture=picture):
+                    android_players.update(message, picture)
+                    return False
+                GLib.idle_add(run_update)
+            elif message.get("type") == "android-media-remove":
+                session_id = message.get("id")
+                def run_remove(session_id=session_id):
+                    android_players.remove(session_id)
+                    return False
+                GLib.idle_add(run_remove)
+            elif message.get("type") == "android-media-clear":
+                def run_clear():
+                    android_players.clear()
+                    return False
+                GLib.idle_add(run_clear)
             elif message.get("type") == "image":
                 pictures.offer(picture)
             elif message.get("type") == "open":
