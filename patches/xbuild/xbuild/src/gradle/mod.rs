@@ -103,6 +103,9 @@ pub fn build(env: &Build, libraries: Vec<PathBuf>) -> Result<()> {
                     targetSdk = {target_sdk}
                     versionCode = {version_code}
                     versionName = '{version_name}'
+                    ndk {{
+                        abiFilters += ['{abi}']
+                    }}
                     // Portal's UI is English; drop AndroidX's translations.
                     resourceConfigurations += ['en']
                 }}
@@ -155,6 +158,7 @@ pub fn build(env: &Build, libraries: Vec<PathBuf>) -> Result<()> {
         min_sdk = min_sdk,
         version_code = version_code,
         version_name = version_name,
+        abi = crate::ABI,
         legacy_packaging = legacy_packaging,
         dependencies = dependencies,
     );
