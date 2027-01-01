@@ -59,7 +59,9 @@ internal class ExtendedDesktop(private val host: PortalActivity) {
             val view = host.desktopWindow.decorView
             if (view.hasPointerCapture()) return
             if (!host.wantsPointerCapture() || SessionControls.blocksDesktopInput()) return
-            if (!host.hasWindowFocus()) {
+            if (!host.hasWindowFocus() && !AndroidAppsBridge.appWindowFocused()) {
+                // Keep Chrome top-resumed while its Wayland window owns keyboard focus.
+                AndroidAppsBridge.restorePortalFocus()
                 runCatching {
                     (host.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)
                         .appTasks.firstOrNull()?.moveToFront()
@@ -189,7 +191,9 @@ internal class ExtendedDesktop(private val host: PortalActivity) {
 
     fun onPointerCaptureChanged(hasCapture: Boolean) {
         cancelRecapture()
-        if (!hasCapture && host.wantsPointerCapture() && !SessionControls.blocksDesktopInput()) {
+        val watch = !hasCapture && host.wantsPointerCapture() && !SessionControls.blocksDesktopInput()
+        AndroidAppsBridge.setCaptureRawMouseWatch(watch)
+        if (watch) {
             recaptureAttempts = 0
             host.refreshHandler.post(recapturePointer)
         }
@@ -207,10 +211,17 @@ internal class ExtendedDesktop(private val host: PortalActivity) {
         val touch = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
             event.actionMasked == MotionEvent.ACTION_DOWN
         if (!mouse && !touch) return
+        if (AndroidAppsBridge.appWindowFocused() &&
+            event.actionMasked != MotionEvent.ACTION_DOWN &&
+            event.actionMasked != MotionEvent.ACTION_BUTTON_PRESS
+        ) {
+            return
+        }
         if (host.desktopWindow.decorView.hasPointerCapture() && host.hasWindowFocus()) return
         val now = SystemClock.uptimeMillis()
         if (now - lastPortalFocusRestoreMs >= 50L) {
             lastPortalFocusRestoreMs = now
+            AndroidAppsBridge.restorePortalFocus()
             host.desktopWindow.decorView.requestFocus()
         }
         host.applyPointerCapture()
