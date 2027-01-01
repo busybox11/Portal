@@ -193,6 +193,10 @@ open class PortalActivity : GameActivity() {
         activityDisplayId = currentDisplay()?.displayId
         GamepadBridge.attach(this)
         ClipboardWatch.attach(this)
+        // GameActivity attaches mSurfaceView's captured-pointer listener to native
+        // processMotionEvent (winit). Clear it so PortalActivity's CapturedDesktopPointer
+        // owns captured mouse and touchpad input instead.
+        mSurfaceView?.setOnCapturedPointerListener(null)
         window.decorView.setOnCapturedPointerListener { _, event -> dispatchCaptured(event) }
         AppWindows.portalCreated(this)
     }
@@ -231,7 +235,12 @@ open class PortalActivity : GameActivity() {
      */
     override fun setContentView(view: View) {
         desktopTree = view as FrameLayout
-        frame = ArrowHidingFrame(this).apply {
+        frame = object : ArrowHidingFrame(this@PortalActivity) {
+            // Captured events follow the focus path before DecorView's
+            // listener runs; take them here before focused children see them.
+            override fun dispatchCapturedPointerEvent(event: MotionEvent): Boolean =
+                dispatchCaptured(event) || super.dispatchCapturedPointerEvent(event)
+        }.apply {
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         super.setContentView(frame)

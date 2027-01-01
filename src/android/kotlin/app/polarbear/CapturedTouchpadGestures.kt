@@ -117,7 +117,9 @@ internal class CapturedTouchpadGestures(
         else event.getHistoricalEventTime(sample) * 1_000_000L
 
     private fun unitsPerMm(device: InputDevice?, axis: Int, fallbackMm: Float): Float {
-        val range = device?.getMotionRange(axis, InputDevice.SOURCE_TOUCHPAD) ?: return 1f
+        val range = device?.getMotionRange(axis, InputDevice.SOURCE_TOUCHPAD)
+            ?: device?.getMotionRange(axis)
+            ?: return 1f
         return when {
             range.resolution > 0f -> range.resolution
             range.range > 0f -> range.range / fallbackMm
