@@ -532,6 +532,7 @@ pub(super) fn sync_portal_runtime_assets(assets: &GuestAssets<'_>) {
     install_camera_bridge(assets);
     sync_qt_anim_rate(assets);
     sync_stackclean(assets);
+    sync_zerolen_io(assets);
     // Migrate older APKs that shadowed the distribution's splash executables.
     let _ = fs::remove_file(assets.join("usr/local/bin/ksplashqml"));
     let _ = fs::remove_file(assets.join("usr/local/bin/plasma_waitforname"));
@@ -1414,6 +1415,17 @@ fn sync_stackclean(assets: &GuestAssets<'_>) {
     assets.binary(
         "usr/local/lib/portal/portal-stackclean.so",
         include_bytes!("../../../assets/guest-arm64/portal-stackclean.so"),
+    );
+}
+
+/// Replaces buffer pointers on zero-length read/write calls with a mapped
+/// address so V8 sandbox empty buffers (> 512 GiB) do not trip `access_ok`
+/// `-EFAULT` on 39-bit VA Android ARM64 kernels.
+/// Source: `assets/guest-arm64/portal-zerolen-io.c`.
+fn sync_zerolen_io(assets: &GuestAssets<'_>) {
+    assets.binary(
+        "usr/local/lib/portal/portal-zerolen-io.so",
+        include_bytes!("../../../assets/guest-arm64/portal-zerolen-io.so"),
     );
 }
 
