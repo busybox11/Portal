@@ -351,6 +351,7 @@ fn resume_anland(
         height: size.height,
         refresh_mhz,
         external_display,
+        is_primary: true,
         socket_path: crate::android::anland::host_socket_path(),
     };
     if existing_session {

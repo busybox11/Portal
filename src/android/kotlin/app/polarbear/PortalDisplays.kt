@@ -51,6 +51,12 @@ internal class PortalDisplays(private val host: PortalActivity) {
     )
         private set
 
+    /** Monitor chosen for dual-monitor extend; null means the first real external display. */
+    var preferredExtendDisplayId by mutableStateOf(
+        preferences.getInt(PREF_EXTEND_DISPLAY, Display.INVALID_DISPLAY).takeIf { it != Display.INVALID_DISPLAY },
+    )
+        private set
+
     fun setTabletPosition(edge: TabletEdge) {
         tabletEdge = edge
         preferences.edit().putString(PREF_TABLET_EDGE, edge.name).apply()
@@ -125,6 +131,37 @@ internal class PortalDisplays(private val host: PortalActivity) {
     private fun putOffKey(permission: DisplayPermission) = "display_setup_put_off_${permission.name.lowercase()}"
 
     private fun askPutOffKey(permission: DisplayPermission) = "display_ask_put_off_${permission.name.lowercase()}"
+
+    /** Display ID currently hosting `ANLAND-2`, or null if not extending. */
+    val extendedDisplayId: Int? get() = host.extendedDisplayId
+
+    fun canExtendTo(displayId: Int): Boolean {
+        val display = displayManager.getDisplay(displayId) ?: return false
+        return canPresentOn(display)
+    }
+
+    fun selectExtendDisplay(displayId: Int) {
+        if (displayId == Display.DEFAULT_DISPLAY || !canExtendTo(displayId)) return
+        preferredExtendDisplayId = displayId
+        preferences.edit().putInt(PREF_EXTEND_DISPLAY, displayId).apply()
+    }
+
+    fun extendTarget(): Target? {
+        val candidates = targets().filter { it.id != Display.DEFAULT_DISPLAY && canExtendTo(it.id) }
+        val preferred = preferredExtendDisplayId
+        return candidates.firstOrNull { it.id == preferred } ?: candidates.firstOrNull()
+    }
+
+    fun extendTo(displayId: Int): Boolean {
+        val display = displayManager.getDisplay(displayId)
+        if (display == null || !canPresentOn(display)) {
+            showMoveError()
+            return false
+        }
+        return host.extendDesktop(display)
+    }
+
+    fun stopExtending() = host.endExtendedDesktop()
 
     /**
      * Moves the desktop to [target]; to a monitor, first through the setup for
@@ -377,6 +414,7 @@ internal class PortalDisplays(private val host: PortalActivity) {
             false
         }
         private const val PREF_TABLET_EDGE = "tablet_edge"
+        private const val PREF_EXTEND_DISPLAY = "extend_display_id"
         private const val TAG = "PortalDisplays"
         private const val MOVE_TIMEOUT_MS = 1500L
     }

@@ -92,8 +92,42 @@ internal fun ExternalDisplaySettings(
         targets.forEach { target ->
             key(target.id) {
                 val row = remember { RowBoundsHolder() }
-                DisplayRow(target, device, palette, Modifier.rowBounds(row)) { displays.choose(target, row.value, onMove) }
+                DisplayRow(
+                    target,
+                    device,
+                    palette,
+                    Modifier.rowBounds(row),
+                    selectedForExtend = target.id != Display.DEFAULT_DISPLAY && displays.extendTarget()?.id == target.id,
+                ) {
+                    if (target.id != Display.DEFAULT_DISPLAY) {
+                        displays.selectExtendDisplay(target.id)
+                    } else {
+                        displays.choose(target, row.value, onMove)
+                    }
+                }
             }
+            SettingsDivider(palette)
+        }
+        displays.extendTarget()?.let { ext ->
+            val extending = displays.extendedDisplayId == ext.id
+            SettingsToggle(
+                title = "Extend desktop (dual monitor)",
+                subtitle = if (extending) {
+                    "Extended across built-in screen and ${ext.name} (Ctrl+Alt releases mouse)"
+                } else {
+                    "Use this $device and ${ext.name} together. Tap a monitor above to choose it."
+                },
+                checked = extending,
+                palette = palette,
+                icon = PortalGlyph.Monitor,
+                onChange = { enable ->
+                    if (enable) {
+                        if (displays.extendTo(ext.id)) onMove()
+                    } else {
+                        displays.stopExtending()
+                    }
+                },
+            )
             SettingsDivider(palette)
         }
         val floatingRow = remember { RowBoundsHolder() }
@@ -183,11 +217,18 @@ private fun touchNeedsSetup(displays: PortalDisplays): Boolean =
 
 /** One display: tap to move the desktop there; the current one carries a check. */
 @Composable
-private fun DisplayRow(target: PortalDisplays.Target, device: String, palette: PortalPalette, modifier: Modifier, onClick: () -> Unit) {
+private fun DisplayRow(
+    target: PortalDisplays.Target,
+    device: String,
+    palette: PortalPalette,
+    modifier: Modifier,
+    selectedForExtend: Boolean,
+    onClick: () -> Unit,
+) {
     Row(
         modifier.fillMaxWidth()
             .selectable(
-                selected = target.current,
+                selected = target.current || selectedForExtend,
                 enabled = LocalUtilityContentActive.current && !target.current,
                 role = Role.RadioButton,
                 onClick = onClick,
@@ -202,7 +243,7 @@ private fun DisplayRow(target: PortalDisplays.Target, device: String, palette: P
         }
         SettingsGlyph(glyph, palette)
         SettingsRowText(target.name, target.resolution, palette, Modifier.weight(1f).padding(end = 12.dp))
-        if (target.current) {
+        if (target.current || selectedForExtend) {
             Canvas(Modifier.size(18.dp)) {
                 val stroke = 2.dp.toPx()
                 drawLine(palette.accent, Offset(size.width * 0.16f, size.height * 0.54f),

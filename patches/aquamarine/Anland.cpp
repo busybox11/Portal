@@ -28,10 +28,12 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <bit>
 #include <set>
+#include <string>
 #include <thread>
 
 using namespace Aquamarine;
@@ -158,6 +160,7 @@ void writeTransformState(uint32_t transform) {
 
 // The screen Android gives Portal: buffer size, refresh and pre-rotation.
 struct Screenful {
+    std::string outputName;
     unsigned width, height, refresh, transform;
 };
 
@@ -170,7 +173,7 @@ struct Screenful {
 struct RuleWorker {
     std::mutex mu;
     std::condition_variable cv;
-    std::optional<Screenful> pending;
+    std::map<std::string, Screenful> pending;
     bool stop = false;
     std::thread worker;
 
@@ -186,7 +189,7 @@ struct RuleWorker {
     void request(const Screenful& screen) {
         {
             std::lock_guard lock(mu);
-            pending = screen;
+            pending[screen.outputName] = screen;
         }
         cv.notify_one();
     }
@@ -195,10 +198,11 @@ struct RuleWorker {
             Screenful screen{};
             {
                 std::unique_lock lock(mu);
-                cv.wait(lock, [this]() { return stop || pending.has_value(); });
+                cv.wait(lock, [this]() { return stop || !pending.empty(); });
                 if (stop) return;
-                screen = *pending;
-                pending.reset();
+                auto it = pending.begin();
+                screen = it->second;
+                pending.erase(it);
             }
             sendIpc(screen);
         }
@@ -211,12 +215,14 @@ struct RuleWorker {
         sockaddr_un addr{.sun_family = AF_UNIX};
         if (sockPath.size() >= sizeof(addr.sun_path)) return;
         strcpy(addr.sun_path, sockPath.c_str());
-        char cmd[384];
+        const char* name = s.outputName.c_str();
+        const char* pos = (s.outputName == outputName()) ? "auto" : "auto-right";
+        char cmd[448];
         int len = snprintf(cmd, sizeof(cmd),
-            "eval if _G.portal_set_output then _G.portal_set_output(\"%ux%u@%u.%03u\",%u) "
-            "else hl.monitor({output=\"%s\",mode=\"%ux%u@%u.%03u\",position=\"auto\",scale=1,transform=%u}) end",
-            s.width, s.height, s.refresh / 1000, s.refresh % 1000, s.transform,
-            outputName(), s.width, s.height, s.refresh / 1000, s.refresh % 1000, s.transform);
+            "eval if _G.portal_set_output then _G.portal_set_output(\"%ux%u@%u.%03u\",%u,\"%s\") "
+            "else hl.monitor({output=\"%s\",mode=\"%ux%u@%u.%03u\",position=\"%s\",scale=1,transform=%u}) end",
+            s.width, s.height, s.refresh / 1000, s.refresh % 1000, s.transform, name,
+            name, s.width, s.height, s.refresh / 1000, s.refresh % 1000, pos, s.transform);
         if (len <= 0 || len >= int(sizeof(cmd))) return;
         for (int attempt = 0; attempt < 10; ++attempt) {
             Fd sock;
@@ -566,10 +572,19 @@ struct Stylus {
 };
 
 struct Backend;
+struct OutputChannel;
 struct Output final : IOutput {
     Backend* owner;
-    Output(Backend* p) : owner(p) { name = outputName(); description = "Portal display"; }
-    ~Output() override { events.destroy.emit(); }
+    OutputChannel* channel;
+    bool destroyed = false;
+    Output(Backend* p, OutputChannel* ch, const char* outName);
+    ~Output() override { destroyOutput(); }
+    void destroyOutput() {
+        if (!destroyed) {
+            destroyed = true;
+            events.destroy.emit();
+        }
+    }
     bool test() override { return true; }
     bool commit() override;
     Ref<IBackendImplementation> getBackend() override;
@@ -579,29 +594,76 @@ struct Output final : IOutput {
     bool pendingIdleFrame() override { return needsFrame; }
 };
 
-struct Backend final : IBackendImplementation {
-    CWeakPointer<Backend> self;
-    CWeakPointer<CBackend> parent;
+struct OutputChannel {
+    std::string outName;
+    std::string socketPath;
+    std::string damagePath;
+    bool isPrimary = false;
     Ref<Output> output;
-    Ref<IKeyboard> keyboard = makeShared<Device<IKeyboard>>("Portal Keyboard");
-    Ref<IPointer> pointer = makeShared<Device<IPointer>>("Portal Pointer");
-    Ref<ITouch> touch = makeShared<Device<ITouch>>("Portal Touch");
-    Stylus stylus;
-    Fd control, drm, poller, damage, channels[5];
+    Fd control, damage, channels[5];
     uint32_t* index = nullptr;
     std::vector<Ref<Buffer>> buffers;
     Ref<Buffer> selected;
     uint64_t frame = 0;
     uint32_t refresh = 60000;
+    Vector2D size;
+    uint32_t displayTransform = 0;
+    bool connected = false, announced = false, drawn = false;
+
+    ~OutputChannel() {
+        if (index) munmap(index, sizeof(uint32_t));
+    }
+    bool hasControl() const { return control.fd >= 0; }
+    Vector2D uprightSize() const {
+        return (displayTransform == 1 || displayTransform == 3) ? Vector2D{size.y, size.x} : size;
+    }
+    bool pickup() {
+        if (control.fd < 0) return false;
+        Header h{9,0};
+        return send(control.fd, &h, sizeof(h), MSG_NOSIGNAL) == sizeof(h);
+    }
+    void hint() {
+        if (damage.fd >= 0) send(damage.fd, "D", 1, MSG_NOSIGNAL);
+    }
+    void publishMode() {
+        if (!output) return;
+        auto mode = makeShared<SOutputMode>(SOutputMode{.pixelSize=size,.refreshRate=refresh,.preferred=true});
+        output->modes = {mode};
+    }
+    void resetConnection() {
+        if (index) munmap(index, sizeof(uint32_t));
+        index = nullptr;
+        selected.reset();
+        buffers.clear();
+        for (auto& f : channels) f.set();
+        connected = false;
+    }
+    bool ownsFd(int fd) const {
+        return fd >= 0 && (fd == control.fd || fd == channels[0].fd || fd == channels[2].fd);
+    }
+};
+
+Output::Output(Backend* p, OutputChannel* ch, const char* outName) : owner(p), channel(ch) {
+    name = outName;
+    description = ch->isPrimary ? "Portal display" : "Portal external display";
+}
+
+struct Backend final : IBackendImplementation {
+    CWeakPointer<Backend> self;
+    CWeakPointer<CBackend> parent;
+    OutputChannel primary;
+    OutputChannel secondary;
+    Ref<IKeyboard> keyboard = makeShared<Device<IKeyboard>>("Portal Keyboard");
+    Ref<IPointer> pointer = makeShared<Device<IPointer>>("Portal Pointer");
+    Ref<ITouch> touch = makeShared<Device<ITouch>>("Portal Touch");
+    Stylus stylus;
+    Fd drm, poller, hotplugTimer;
     std::optional<uint32_t> eventTime;
     // Logical px per buffer px for finger scrolling (the session's scale).
     double scrollScale = 1;
     std::set<uint32_t> keys, buttons, contacts;
     std::optional<int> decoTouchId, clientDragTouchId;
     bool touchFramePending = false;
-    Vector2D size;
-    uint32_t displayTransform = 0;
-    bool connected = false, announced = false, drawn = false;
     bool pointerCaptured = false, hasLastPointer = false;
     Vector2D lastPointer;
     RuleWorker ruleWorker;
@@ -609,21 +671,27 @@ struct Backend final : IBackendImplementation {
     uint32_t scaleChecked = 0;
     PointerLockProbe pointerLock;
     TouchDragProbe touchDrag;
-    Backend(Ref<CBackend> p) : parent(p) {}
-    ~Backend() override { if (index) munmap(index, sizeof(uint32_t)); }
-    Vector2D uprightSize() const {
-        return (displayTransform == 1 || displayTransform == 3) ? Vector2D{size.y, size.x} : size;
+    Backend(Ref<CBackend> p) : parent(p) {
+        primary.isPrimary = true;
+        primary.outName = outputName();
+        primary.damagePath = "/tmp/anland/damage.sock";
+        secondary.isPrimary = false;
+        secondary.outName = "ANLAND-2";
+        secondary.socketPath = "/tmp/anland/display-1.sock";
+        secondary.damagePath = "/tmp/anland/damage-1.sock";
     }
-    void applyTransform(uint32_t next, bool forceIpc = false) {
+    ~Backend() override = default;
+    void applyTransform(OutputChannel& ch, uint32_t next, bool forceIpc = false) {
         next &= 3;
-        const bool changed = next != displayTransform;
-        displayTransform = next;
-        writeTransformState(displayTransform);
-        if (announced && (changed || forceIpc))
-            requestRule();
+        const bool changed = next != ch.displayTransform;
+        ch.displayTransform = next;
+        if (ch.isPrimary)
+            writeTransformState(ch.displayTransform);
+        if (ch.announced && (changed || forceIpc))
+            requestRule(ch);
     }
-    void requestRule() {
-        ruleWorker.request({unsigned(size.x), unsigned(size.y), refresh, displayTransform});
+    void requestRule(const OutputChannel& ch) {
+        ruleWorker.request({ch.outName, unsigned(ch.size.x), unsigned(ch.size.y), ch.refresh, ch.displayTransform});
     }
     // The scale helper publishes the scale of the screen Portal is on, which
     // changes when the desktop moves to a monitor and back.
@@ -645,12 +713,12 @@ struct Backend final : IBackendImplementation {
         }
     }
     void sendConsumerVar(uint32_t var, uint32_t value) {
-        if (!connected || channels[2].fd < 0) return;
+        if (!primary.connected || primary.channels[2].fd < 0) return;
         OutputWire out{{DATA_MSG_OUTPUT_EVENT, 20}, OUTPUT_SET_CONSUMER_VAR, var, value, 0, 0};
-        send(channels[2].fd, &out, sizeof(out), MSG_NOSIGNAL);
+        send(primary.channels[2].fd, &out, sizeof(out), MSG_NOSIGNAL);
     }
     void syncPointerCapture() {
-        if (!connected) return;
+        if (!primary.connected) return;
         const bool want = pointerLock.isLocked();
         if (want != pointerCaptured) {
             pointerCaptured = want;
@@ -679,145 +747,210 @@ struct Backend final : IBackendImplementation {
         e.data.fd = fd;
         return epoll_ctl(poller.fd, EPOLL_CTL_ADD, fd, &e) == 0;
     }
-    bool pickup() {
-        Header h{9,0};
-        return send(control.fd, &h, sizeof(h), MSG_NOSIGNAL) == sizeof(h);
+    void unwatch(int fd) {
+        if (fd >= 0) epoll_ctl(poller.fd, EPOLL_CTL_DEL, fd, nullptr);
     }
-    void hint() {
-        if (damage.fd >= 0) send(damage.fd, "D", 1, MSG_NOSIGNAL);
+    bool connectChannel(OutputChannel& ch) {
+        sockaddr_un addr{.sun_family=AF_UNIX};
+        if (ch.socketPath.empty() || ch.socketPath.size() >= sizeof(addr.sun_path)) return false;
+        ch.control.set(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (ch.control.fd < 0) return false;
+        strcpy(addr.sun_path, ch.socketPath.c_str());
+        if (connect(ch.control.fd, (sockaddr*)&addr, sizeof(addr))) {
+            ch.control.set();
+            return false;
+        }
+        timeval timeout{2,0};
+        setsockopt(ch.control.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        Header h{2,0};
+        Screen screen{};
+        if (send(ch.control.fd, &h, sizeof(h), MSG_NOSIGNAL) != sizeof(h) ||
+            !readAll(ch.control.fd, &h, sizeof(h)) ||
+            h.kind != 7 || h.bytes != sizeof(screen) || !readAll(ch.control.fd, &screen, sizeof(screen))) {
+            ch.control.set();
+            return false;
+        }
+        if (screen.refresh) ch.refresh = screen.refresh;
+        ch.damage.set(socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+        if (ch.damage.fd >= 0 && ch.damagePath.size() < sizeof(addr.sun_path)) {
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            strcpy(addr.sun_path, ch.damagePath.c_str());
+            if (connect(ch.damage.fd, (sockaddr*)&addr, sizeof(addr))) ch.damage.set();
+        }
+        fprintf(stderr, "Portal Anland [%s]: connected %ux%u @ %u mHz\n",
+                ch.outName.c_str(), screen.width, screen.height, ch.refresh);
+        if (!watch(ch.control.fd) || !ch.pickup()) {
+            unwatch(ch.control.fd);
+            ch.control.set();
+            ch.damage.set();
+            return false;
+        }
+        return true;
     }
     bool start() override {
         drm.set(open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC));
         poller.set(epoll_create1(EPOLL_CLOEXEC));
-        control.set(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
         stylus.leaveTimer.set(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+        hotplugTimer.set(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
         if (auto s = getenv("PORTAL_DESKTOP_SCALE"); s && atof(s) >= 0.5 && atof(s) <= 5)
             scrollScale = 1 / atof(s);
-        sockaddr_un addr{.sun_family=AF_UNIX};
         auto path = getenv("ANLAND_SOCKET");
-        if (!path || strlen(path) >= sizeof(addr.sun_path) || drm.fd < 0) return false;
-        strcpy(addr.sun_path,path);
-        if (connect(control.fd,(sockaddr*)&addr,sizeof(addr))) return false;
-        timeval timeout{2,0};
-        setsockopt(control.fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-        Header h{2,0};
-        Screen screen{};
-        if (send(control.fd,&h,sizeof(h),MSG_NOSIGNAL) != sizeof(h) || !readAll(control.fd,&h,sizeof(h)) ||
-            h.kind != 7 || h.bytes != sizeof(screen) || !readAll(control.fd,&screen,sizeof(screen))) return false;
-        if (screen.refresh) refresh = screen.refresh;
-        damage.set(socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-        strcpy(addr.sun_path,"/tmp/anland/damage.sock");
-        if (connect(damage.fd,(sockaddr*)&addr,sizeof(addr))) damage.set();
-        fprintf(stderr,"Portal Anland: connected %ux%u @ %u mHz\n",screen.width,screen.height,refresh);
-        return watch(control.fd) && (stylus.leaveTimer.fd < 0 || watch(stylus.leaveTimer.fd)) && pickup();
+        if (!path || drm.fd < 0) return false;
+        primary.socketPath = path;
+        if (!connectChannel(primary)) return false;
+        if (stylus.leaveTimer.fd >= 0) watch(stylus.leaveTimer.fd);
+        if (hotplugTimer.fd >= 0) {
+            itimerspec spec{};
+            spec.it_value.tv_nsec = 500 * 1000000;
+            spec.it_interval.tv_nsec = 500 * 1000000;
+            timerfd_settime(hotplugTimer.fd, 0, &spec, nullptr);
+            watch(hotplugTimer.fd);
+        }
+        return true;
     }
     std::vector<Ref<SPollFD>> pollFDs() override {
         if (poller.fd < 0) return {};
         return {makeShared<SPollFD>(poller.fd, [this]() { dispatchEvents(); })};
     }
     void onReady() override {
-        output = makeShared<Output>(this);
-        output->swapchain = CSwapchain::create(parent->primaryAllocator,self.lock());
+        primary.output = makeShared<Output>(this, &primary, primary.outName.c_str());
+        primary.output->swapchain = CSwapchain::create(parent->primaryAllocator, self.lock());
     }
-    // The mode Hyprland takes at startup, and the one its rule then names.
-    void publishMode() {
-        auto mode = makeShared<SOutputMode>(SOutputMode{.pixelSize=size,.refreshRate=refresh,.preferred=true});
-        output->modes = {mode};
-    }
-    bool attach() {
+    bool attach(OutputChannel& ch) {
         Header h{};
-        if (!receive(control.fd,h,channels,5) || h.kind != 10) return false;
-        auto ptr = mmap(nullptr,sizeof(uint32_t),PROT_READ,MAP_SHARED,channels[3].fd,0);
+        if (!receive(ch.control.fd, h, ch.channels, 5) || h.kind != 10) return false;
+        auto ptr = mmap(nullptr, sizeof(uint32_t), PROT_READ, MAP_SHARED, ch.channels[3].fd, 0);
         if (ptr == MAP_FAILED) return false;
-        index = static_cast<uint32_t*>(ptr);
+        ch.index = static_cast<uint32_t*>(ptr);
         Fd fds[8];
         BufferInfo info[8]{};
         timeval timeout{2,0};
-        setsockopt(channels[2].fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-        if (!receive(channels[2].fd,h,fds,8) || h.kind != 200 || !readAll(channels[2].fd,info,h.bytes)) return false;
+        setsockopt(ch.channels[2].fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        if (!receive(ch.channels[2].fd, h, fds, 8) || h.kind != 200 || !readAll(ch.channels[2].fd, info, h.bytes)) return false;
         for (unsigned i=0; i<h.bytes/sizeof(BufferInfo); ++i) {
             const auto& b = info[i];
             if (!b.width || !b.height || b.format != 1 || b.stride < b.width*4 || b.width != info[0].width || b.height != info[0].height) return false;
-            buffers.push_back(makeShared<Buffer>(fds[i].fd,b));
+            ch.buffers.push_back(makeShared<Buffer>(fds[i].fd, b));
             fds[i].fd = -1;
         }
-        if (!watch(channels[0].fd) || !watch(channels[2].fd)) return false;
+        if (!watch(ch.channels[0].fd) || !watch(ch.channels[2].fd)) return false;
         // The consumer writes INPUT_DISPLAY_TRANSFORM right after the buffer
         // set. Take it before announcing or updating the output mode so
         // Hyprland applies the pre-rotation together with the new buffers.
-        const uint32_t previousTransform = displayTransform;
+        const uint32_t previousTransform = ch.displayTransform;
         {
-            pollfd pfd{.fd = channels[2].fd, .events = POLLIN};
+            pollfd pfd{.fd = ch.channels[2].fd, .events = POLLIN};
             if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
                 Input e{};
-                if (recv(channels[2].fd, &e, sizeof(e), MSG_PEEK | MSG_DONTWAIT) == sizeof(e) &&
+                if (recv(ch.channels[2].fd, &e, sizeof(e), MSG_PEEK | MSG_DONTWAIT) == sizeof(e) &&
                     e.header.kind == 102 && e.header.bytes == 20 && e.type == INPUT_DISPLAY_TRANSFORM &&
-                    readAll(channels[2].fd, &e, sizeof(e))) {
-                    displayTransform = e.a & 3;
-                    writeTransformState(displayTransform);
+                    readAll(ch.channels[2].fd, &e, sizeof(e))) {
+                    ch.displayTransform = e.a & 3;
+                    if (ch.isPrimary)
+                        writeTransformState(ch.displayTransform);
                 }
             }
         }
-        const auto previous = size;
-        size = buffers[0]->size;
-        connected = true;
-        scaleChecked = 0;
-        if (!announced) {
-            publishMode();
-            announced = true;
-            parent->events.newOutput.emit(output);
-            parent->events.newKeyboard.emit(keyboard);
-            parent->events.newPointer.emit(pointer);
-            parent->events.newTouch.emit(touch);
-            parent->events.newTablet.emit(stylus.tablet);
-            parent->events.newTabletTool.emit(stylus.pen);
-            parent->events.newTabletTool.emit(stylus.eraser);
-            if (displayTransform != 0)
-                requestRule();
-        } else {
-            if (size != previous)
-                publishMode();
-            if (size != previous || displayTransform != previousTransform)
-                requestRule();
+        const auto previous = ch.size;
+        ch.size = ch.buffers[0]->size;
+        ch.connected = true;
+        if (ch.isPrimary) scaleChecked = 0;
+        if (!ch.output) {
+            ch.output = makeShared<Output>(this, &ch, ch.outName.c_str());
+            ch.output->swapchain = CSwapchain::create(parent->primaryAllocator, self.lock());
         }
-        syncPointerCapture();
+        if (!ch.announced) {
+            ch.publishMode();
+            ch.announced = true;
+            parent->events.newOutput.emit(ch.output);
+            if (ch.isPrimary) {
+                parent->events.newKeyboard.emit(keyboard);
+                parent->events.newPointer.emit(pointer);
+                parent->events.newTouch.emit(touch);
+                parent->events.newTablet.emit(stylus.tablet);
+                parent->events.newTabletTool.emit(stylus.pen);
+                parent->events.newTabletTool.emit(stylus.eraser);
+                if (ch.displayTransform != 0)
+                    requestRule(ch);
+            } else {
+                requestRule(ch);
+            }
+        } else {
+            if (ch.size != previous)
+                ch.publishMode();
+            if (ch.size != previous || ch.displayTransform != previousTransform)
+                requestRule(ch);
+        }
+        if (ch.isPrimary) syncPointerCapture();
         // New buffers hold nothing yet (age 0): repaint all of them.
-        output->needsFrame = true;
-        output->events.needsFrame.emit();
-        hint();
-        fprintf(stderr,"Portal Anland: %zu buffers %dx%d transform=%u\n",buffers.size(),int(size.x),int(size.y),displayTransform);
+        ch.output->needsFrame = true;
+        ch.output->events.needsFrame.emit();
+        ch.hint();
+        fprintf(stderr, "Portal Anland [%s]: %zu buffers %dx%d transform=%u\n",
+                ch.outName.c_str(), ch.buffers.size(), int(ch.size.x), int(ch.size.y), ch.displayTransform);
         return true;
     }
-    void detach() {
-        const auto time = nowMs();
-        stylus.leave(time);
-        if (decoTouchId) {
-            decoTouchId.reset();
-            pointer->events.button.emit(IPointer::SButtonEvent{time, BTN_LEFT_CODE, false});
-            pointer->events.frame.emit();
-            touchDrag.setCursorHidden(true);
+    void detach(OutputChannel& ch, bool forceUnplug = false) {
+        if (ch.isPrimary) {
+            const auto time = nowMs();
+            stylus.leave(time);
+            if (decoTouchId) {
+                decoTouchId.reset();
+                pointer->events.button.emit(IPointer::SButtonEvent{time, BTN_LEFT_CODE, false});
+                pointer->events.frame.emit();
+                touchDrag.setCursorHidden(true);
+            }
+            if (clientDragTouchId) {
+                clientDragTouchId.reset();
+                if (touchDrag.isDragging()) touchDrag.endDrag();
+            }
+            for (auto id : contacts) touch->events.cancel.emit(ITouch::SCancelEvent{time,int(id)});
+            for (auto key : keys) keyboard->events.key.emit(IKeyboard::SKeyEvent{time,key,false});
+            for (auto b : buttons) pointer->events.button.emit(IPointer::SButtonEvent{time,b,false});
+            if (!contacts.empty()) touch->events.frame.emit();
+            if (!buttons.empty()) pointer->events.frame.emit();
+            contacts.clear(); keys.clear(); buttons.clear();
+            touchFramePending = false;
+            eventTime.reset();
+            pointerCaptured = false;
+            hasLastPointer = false;
         }
-        if (clientDragTouchId) {
-            clientDragTouchId.reset();
-            if (touchDrag.isDragging()) touchDrag.endDrag();
+        unwatch(ch.channels[0].fd);
+        unwatch(ch.channels[2].fd);
+        ch.resetConnection();
+        if (!ch.isPrimary && (forceUnplug || access(ch.socketPath.c_str(), F_OK) != 0)) {
+            fprintf(stderr, "Portal Anland [%s]: unplugged\n", ch.outName.c_str());
+            unwatch(ch.control.fd);
+            ch.control.set();
+            ch.damage.set();
+            if (ch.output) {
+                ch.output->destroyOutput();
+                ch.output.reset();
+            }
+            ch.announced = false;
+            ch.size = {};
+            ch.displayTransform = 0;
+            return;
         }
-        for (auto id : contacts) touch->events.cancel.emit(ITouch::SCancelEvent{time,int(id)});
-        for (auto key : keys) keyboard->events.key.emit(IKeyboard::SKeyEvent{time,key,false});
-        for (auto b : buttons) pointer->events.button.emit(IPointer::SButtonEvent{time,b,false});
-        if (!contacts.empty()) touch->events.frame.emit();
-        if (!buttons.empty()) pointer->events.frame.emit();
-        contacts.clear(); keys.clear(); buttons.clear();
-        touchFramePending = false;
-        eventTime.reset();
-        pointerCaptured = false;
-        hasLastPointer = false;
-        if (index) munmap(index,sizeof(uint32_t));
-        index = nullptr;
-        selected.reset();
-        buffers.clear();
-        for (auto& f : channels) f.set();
-        connected = false;
-        pickup();
+        ch.pickup();
+    }
+    // Warps the pointer to an upright normalized position on the tablet's own
+    // output. Hyprland maps a warp that names an output through that output's
+    // transform and focuses it, so the inverse transform is applied first.
+    // Without an output the position spans the whole layout, which put
+    // touches on the external monitor once one was attached.
+    void warpPrimary(uint32_t time, const Vector2D& upright) {
+        if (!primary.output) {
+            pointer->events.warp.emit(IPointer::SWarpEvent{time, upright, {}});
+            return;
+        }
+        constexpr eTransform inverse[] = {HYPRUTILS_TRANSFORM_NORMAL, HYPRUTILS_TRANSFORM_270,
+                                          HYPRUTILS_TRANSFORM_180, HYPRUTILS_TRANSFORM_90};
+        const auto mapped = CBox{upright.x, upright.y, 0.0, 0.0}
+                                .transform(inverse[primary.displayTransform & 3], 1.0, 1.0)
+                                .pos();
+        pointer->events.warp.emit(IPointer::SWarpEvent{time, mapped, primary.output});
     }
     // An INPUT_EVENT_TIME stamps the timed event written right after it.
     uint32_t takeTime() {
@@ -825,37 +958,39 @@ struct Backend final : IBackendImplementation {
         eventTime.reset();
         return time;
     }
-    bool inputs() {
-        followScale();
+    bool inputs(OutputChannel& ch) {
+        if (ch.isPrimary) followScale();
         for (int limit = 0; limit < 512; ++limit) {
             Input e{};
-            auto n = recv(channels[2].fd,&e,sizeof(e),MSG_PEEK | MSG_DONTWAIT);
+            auto n = recv(ch.channels[2].fd, &e, sizeof(e), MSG_PEEK | MSG_DONTWAIT);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) return true;
-            if (n <= 0 || !readAll(channels[2].fd,&e,sizeof(e)) || e.header.kind != 102 || e.header.bytes != 20) return false;
+            if (n <= 0 || !readAll(ch.channels[2].fd, &e, sizeof(e)) || e.header.kind != 102 || e.header.bytes != 20) return false;
             auto [a,b,c,d] = std::array{e.a,e.b,e.c,e.d};
             auto f = [](uint32_t v){ return std::bit_cast<float>(v); };
             switch (e.type) {
                 case INPUT_EVENT_TIME:
-                    eventTime = uint32_t((uint64_t(a) | (uint64_t(b)<<32))/1000000);
+                    if (ch.isPrimary)
+                        eventTime = uint32_t((uint64_t(a) | (uint64_t(b)<<32))/1000000);
                     break;
                 case INPUT_TOUCH: {
+                    if (!ch.isPrimary) break;
                     const auto now = takeTime();
                     const int id = int(d);
-                    Vector2D pos = Vector2D{f(b),f(c)}/uprightSize();
+                    Vector2D pos = Vector2D{f(b),f(c)}/ch.uprightSize();
                     if (!a) {
                         if (decoTouchId) break;
                         if (contacts.empty() && !pointerCaptured && buttons.empty()) {
+                            // Warp first: the decoration test and Hyprland's
+                            // touch handling both use the focused monitor.
+                            warpPrimary(now, pos);
+                            pointer->events.frame.emit();
                             if (touchDrag.isFloatingWindowDecoration(pos)) {
                                 decoTouchId = id;
-                                pointer->events.warp.emit(IPointer::SWarpEvent{now, pos, {}});
-                                pointer->events.frame.emit();
                                 pointer->events.button.emit(IPointer::SButtonEvent{now, BTN_LEFT_CODE, true});
                                 pointer->events.frame.emit();
                                 touchDrag.setCursorHidden(true);
                                 break;
                             }
-                            pointer->events.warp.emit(IPointer::SWarpEvent{now, pos, {}});
-                            pointer->events.frame.emit();
                         }
                         contacts.insert(d);
                         touchFramePending = true;
@@ -883,7 +1018,7 @@ struct Backend final : IBackendImplementation {
                     } else {
                         if (decoTouchId) {
                             if (id == *decoTouchId) {
-                                pointer->events.warp.emit(IPointer::SWarpEvent{now, pos, {}});
+                                warpPrimary(now, pos);
                                 pointer->events.frame.emit();
                                 touchDrag.setCursorHidden(true);
                             }
@@ -894,7 +1029,7 @@ struct Backend final : IBackendImplementation {
                         if (!pointerCaptured && buttons.empty() && touchDrag.isDragging()) {
                             if (!clientDragTouchId) clientDragTouchId = id;
                             if (*clientDragTouchId == id) {
-                                pointer->events.warp.emit(IPointer::SWarpEvent{now, pos, {}});
+                                warpPrimary(now, pos);
                                 pointer->events.frame.emit();
                                 touchDrag.setCursorHidden(true);
                             }
@@ -903,34 +1038,37 @@ struct Backend final : IBackendImplementation {
                     break;
                 }
                 case INPUT_TOUCH_FRAME:
-                    if (touchFramePending) {
+                    if (ch.isPrimary && touchFramePending) {
                         touchFramePending = false;
                         touch->events.frame.emit();
                     }
                     break;
                 case INPUT_KEY: {
+                    if (!ch.isPrimary) break;
                     const auto now = takeTime();
                     if (a == 0) keys.insert(b); else keys.erase(b);
                     keyboard->events.key.emit(IKeyboard::SKeyEvent{now,b,a == 0});
                     break;
                 }
                 case INPUT_POINTER_MOTION: {
+                    if (!ch.isPrimary) break;
                     const auto now = takeTime();
                     const Vector2D pos{f(a), f(b)}, delta{f(c), f(d)};
-                    if (pointerCaptured || (hasLastPointer && pos == lastPointer && (delta.x != 0.0 || delta.y != 0.0))) {
+                    const bool hasDelta = (delta.x != 0.0 || delta.y != 0.0);
+                    if (pointerCaptured || (hasDelta && ((hasLastPointer && pos == lastPointer) || pos == Vector2D{0, 0}))) {
                         pointer->events.move.emit(IPointer::SMoveEvent{now, delta * scrollScale, delta});
                     } else {
                         lastPointer = pos;
                         hasLastPointer = true;
-                        // Coordinates from Android are already in upright
-                        // output space; pass an empty output so Hyprland does
-                        // not apply monitor->transform a second time.
-                        pointer->events.warp.emit(IPointer::SWarpEvent{now, pos / uprightSize(), {}});
+                        // Coordinates from Android are in upright space of
+                        // the tablet's output.
+                        warpPrimary(now, pos / ch.uprightSize());
                     }
                     pointer->events.frame.emit();
                     break;
                 }
                 case INPUT_POINTER_BUTTON: {
+                    if (!ch.isPrimary) break;
                     const auto now = takeTime();
                     if (b) buttons.insert(a); else buttons.erase(a);
                     pointer->events.button.emit(IPointer::SButtonEvent{now,a,b != 0});
@@ -938,27 +1076,32 @@ struct Backend final : IBackendImplementation {
                     break;
                 }
                 case INPUT_POINTER_AXIS:
+                    if (!ch.isPrimary) break;
                     // Whole wheel clicks: 15 degrees and 120 high-resolution units each.
                     pointer->events.axis.emit(IPointer::SAxisEvent{.timeMs=takeTime(),.axis=static_cast<IPointer::ePointerAxis>(a),
                         .source=IPointer::AQ_POINTER_AXIS_SOURCE_WHEEL,.delta=15.0*f(b),.discrete=120.0*int32_t(c)});
                     pointer->events.frame.emit();
                     break;
                 case INPUT_AXIS_FINGER: case INPUT_AXIS_STOP:
+                    if (!ch.isPrimary) break;
                     // Buffer px of finger travel; a zero value ends the scroll.
                     pointer->events.axis.emit(IPointer::SAxisEvent{.timeMs=takeTime(),.axis=static_cast<IPointer::ePointerAxis>(a),
                         .source=IPointer::AQ_POINTER_AXIS_SOURCE_FINGER,.delta=e.type==INPUT_AXIS_STOP ? 0.0 : f(b)*scrollScale});
                     pointer->events.frame.emit();
                     break;
                 case INPUT_TABLET_AXES:
+                    if (!ch.isPrimary) break;
                     stylus.tilt = {f(a), f(b)};
                     stylus.distance = std::clamp(double(f(c)), 0.0, 1.0);
                     break;
                 case INPUT_TABLET_TOOL: {
+                    if (!ch.isPrimary) break;
                     const auto pressure = std::isfinite(f(c)) ? std::clamp(double(f(c)), 0.0, 1.0) : 0.0;
-                    stylus.state(takeTime(), Vector2D{f(a),f(b)}/uprightSize(), pressure, d);
+                    stylus.state(takeTime(), Vector2D{f(a),f(b)}/ch.uprightSize(), pressure, d);
                     break;
                 }
                 case INPUT_PINCH: {
+                    if (!ch.isPrimary) break;
                     const auto now = takeTime();
                     if (a==0) pointer->events.pinchBegin.emit(IPointer::SPinchBeginEvent{now,2});
                     else if (a==1) pointer->events.pinchUpdate.emit(IPointer::SPinchUpdateEvent{.timeMs=now,.fingers=2,.scale=f(b)});
@@ -966,20 +1109,20 @@ struct Backend final : IBackendImplementation {
                     break;
                 }
                 case INPUT_DISPLAY_REFRESH:
-                    if (a && a != refresh) {
-                        refresh = a;
-                        publishMode();
-                        requestRule();
+                    if (a && a != ch.refresh) {
+                        ch.refresh = a;
+                        ch.publishMode();
+                        requestRule(ch);
                     }
                     break;
                 case INPUT_DISPLAY_TRANSFORM:
-                    applyTransform(a);
+                    applyTransform(ch, a);
                     break;
                 case INPUT_CLIPBOARD: {
                     // The clipboard bridge carries these; drain to keep framed.
                     if (a > 16777216) return false;
                     std::string payload(a,0);
-                    if (!readAll(channels[2].fd,payload.data(),a)) return false;
+                    if (!readAll(ch.channels[2].fd, payload.data(), a)) return false;
                     break;
                 }
                 case INPUT_TEXT: {
@@ -987,12 +1130,13 @@ struct Backend final : IBackendImplementation {
                     // (terminals, X11 clients): emit evdev keys for ASCII.
                     if (a > 16777216) return false;
                     std::string payload(a,0);
-                    if (!readAll(channels[2].fd,payload.data(),a)) return false;
+                    if (!readAll(ch.channels[2].fd, payload.data(), a)) return false;
+                    if (!ch.isPrimary) break;
                     const auto now = nowMs();
-                    for (unsigned char ch : payload) {
+                    for (unsigned char chByte : payload) {
                         uint32_t code = 0;
                         bool shift = false;
-                        if (!asciiToEvdev(ch, code, shift)) continue;
+                        if (!asciiToEvdev(chByte, code, shift)) continue;
                         const bool shiftEdge = shift && !keys.count(42);
                         if (shiftEdge) keyboard->events.key.emit(IKeyboard::SKeyEvent{now, 42, true});
                         keyboard->events.key.emit(IKeyboard::SKeyEvent{now, code, true});
@@ -1005,24 +1149,24 @@ struct Backend final : IBackendImplementation {
         }
         return true;
     }
-    bool render() {
+    bool render(OutputChannel& ch) {
         uint64_t count;
-        if (read(channels[0].fd,&count,sizeof(count)) != sizeof(count)) return false;
-        auto slot = __atomic_load_n(index,__ATOMIC_ACQUIRE);
-        if (slot >= buffers.size()) return false;
-        drawn = false;
-        if (output->needsFrame) {
+        if (read(ch.channels[0].fd, &count, sizeof(count)) != sizeof(count)) return false;
+        auto slot = __atomic_load_n(ch.index, __ATOMIC_ACQUIRE);
+        if (slot >= ch.buffers.size() || !ch.output) return false;
+        ch.drawn = false;
+        if (ch.output->needsFrame) {
             // Hyprland renders and commits inside the frame event. needsFrame
             // stays set until a commit takes the buffer, so a frame without
             // damage still repaints new buffers.
-            selected = buffers[slot];
-            output->events.frame.emit();
-            if (drawn) selected->last = ++frame;
-            selected.reset();
+            ch.selected = ch.buffers[slot];
+            ch.output->events.frame.emit();
+            if (ch.drawn) ch.selected->last = ++ch.frame;
+            ch.selected.reset();
         }
-        uint8_t status = drawn ? 0 : 1;
+        uint8_t status = ch.drawn ? 0 : 1;
         Fd fence;
-        if (drawn) fence.set(gpuFence());
+        if (ch.drawn) fence.set(gpuFence());
         iovec part{&status,1};
         msghdr msg{};
         msg.msg_iov = &part;
@@ -1035,37 +1179,69 @@ struct Backend final : IBackendImplementation {
             p->cmsg_level = SOL_SOCKET;
             p->cmsg_type = SCM_RIGHTS;
             p->cmsg_len = CMSG_LEN(sizeof(int));
-            memcpy(CMSG_DATA(p),&fence.fd,sizeof(int));
+            memcpy(CMSG_DATA(p), &fence.fd, sizeof(int));
         }
-        if (sendmsg(channels[1].fd,&msg,MSG_NOSIGNAL) != 1) return false;
-        if (drawn) {
+        if (sendmsg(ch.channels[1].fd, &msg, MSG_NOSIGNAL) != 1) return false;
+        if (ch.drawn) {
             timespec when{};
             clock_gettime(CLOCK_MONOTONIC, &when);
-            output->events.present.emit(IOutput::SPresentEvent{.presented=true,.when=&when,.seq=unsigned(frame),
-                .refresh=int(1000000000000ull / std::max(refresh, 1000u)),.flags=IOutput::AQ_OUTPUT_PRESENT_VSYNC});
+            ch.output->events.present.emit(IOutput::SPresentEvent{.presented=true,.when=&when,.seq=unsigned(ch.frame),
+                .refresh=int(1000000000000ull / std::max(ch.refresh, 1000u)),.flags=IOutput::AQ_OUTPUT_PRESENT_VSYNC});
         }
         return true;
     }
+    void pollSecondaryHotplug() {
+        if (secondary.hasControl()) {
+            // Portal removes the socket when the display goes away. Don't
+            // rely on the hangup alone: a missed one left the output behind.
+            if (access(secondary.socketPath.c_str(), F_OK) != 0) detach(secondary, true);
+            return;
+        }
+        if (access(secondary.socketPath.c_str(), F_OK) == 0)
+            connectChannel(secondary);
+    }
+    void handleChannelEvent(OutputChannel& ch, const epoll_event& ev, bool& tick) {
+        auto fd = ev.data.fd;
+        if (fd == ch.control.fd) {
+            if (ev.events & (EPOLLHUP | EPOLLERR)) {
+                if (ch.isPrimary) {
+                    unwatch(ch.control.fd);
+                    return;
+                }
+                detach(ch, true);
+                return;
+            }
+            if (!attach(ch)) {
+                fprintf(stderr, "Portal Anland [%s]: attach failed (%d)\n", ch.outName.c_str(), errno);
+                detach(ch);
+            }
+        } else if (fd == ch.channels[0].fd) {
+            tick = true;
+        } else if (fd == ch.channels[2].fd && (ev.events & (EPOLLHUP | EPOLLERR))) {
+            detach(ch);
+        }
+    }
     bool dispatchEvents() override {
-        epoll_event events[8];
-        auto n = epoll_wait(poller.fd,events,8,0);
-        bool tick = false;
+        epoll_event events[16];
+        auto n = epoll_wait(poller.fd, events, 16, 0);
+        bool primaryTick = false, secondaryTick = false;
         for (int i=0; i<n; ++i) {
             auto fd = events[i].data.fd;
-            if (fd == control.fd) {
-                if (events[i].events & (EPOLLHUP | EPOLLERR)) {
-                    epoll_ctl(poller.fd,EPOLL_CTL_DEL,control.fd,nullptr);
-                    return false;
-                }
-                if (!attach()) { fprintf(stderr,"Portal Anland: attach failed (%d)\n",errno); detach(); return false; }
-            } else if (fd == stylus.leaveTimer.fd) {
+            if (fd == stylus.leaveTimer.fd) {
                 uint64_t expired;
-                if (read(fd,&expired,sizeof(expired)) == sizeof(expired)) stylus.leave(nowMs());
-            } else if (fd == channels[0].fd) tick = true;
-            else if (fd == channels[2].fd && (events[i].events & (EPOLLHUP | EPOLLERR))) { detach(); return true; }
+                if (read(fd, &expired, sizeof(expired)) == sizeof(expired)) stylus.leave(nowMs());
+            } else if (fd == hotplugTimer.fd) {
+                uint64_t expired;
+                if (read(fd, &expired, sizeof(expired)) == sizeof(expired)) pollSecondaryHotplug();
+            } else if (primary.ownsFd(fd)) {
+                handleChannelEvent(primary, events[i], primaryTick);
+            } else if (secondary.ownsFd(fd)) {
+                handleChannelEvent(secondary, events[i], secondaryTick);
+            }
         }
-        if (connected && (!inputs() || (tick && !render()))) detach();
-        else syncPointerCapture();
+        if (primary.connected && (!inputs(primary) || (primaryTick && !render(primary)))) detach(primary);
+        if (secondary.connected && (!inputs(secondary) || (secondaryTick && !render(secondary)))) detach(secondary);
+        if (primary.connected) syncPointerCapture();
         return true;
     }
 };
@@ -1077,13 +1253,13 @@ std::vector<SDRMFormat> Output::getRenderFormats() {
 void Output::scheduleFrame(const scheduleFrameReason) {
     // Every request wakes the host: an idle host sleeps with ticks disarmed.
     needsFrame = true;
-    owner->hint();
+    if (channel) channel->hint();
 }
 bool Output::commit() {
     auto snap = state->snapshot();
     enabled = snap.state().enabled;
-    if (owner->selected && snap.state().buffer == owner->selected) {
-        owner->drawn = true;
+    if (channel && channel->selected && snap.state().buffer == channel->selected) {
+        channel->drawn = true;
         needsFrame = false;
     }
     events.commit.emit();
@@ -1099,10 +1275,16 @@ Ref<IBackendImplementation> makeAnland(Ref<CBackend> parent) {
 }
 bool anlandChain(IBackendImplementation* impl, CSwapchain* chain, Ref<IBuffer>* out, int* age) {
     auto backend = dynamic_cast<Backend*>(impl);
-    if (!backend || !backend->output || backend->output->swapchain.get() != chain) return false;
+    if (!backend) return false;
+    OutputChannel* match = nullptr;
+    if (backend->primary.output && backend->primary.output->swapchain.get() == chain)
+        match = &backend->primary;
+    else if (backend->secondary.output && backend->secondary.output->swapchain.get() == chain)
+        match = &backend->secondary;
+    if (!match) return false;
     if (out) {
-        auto buf = backend->selected;
-        if (age) *age = buf && buf->last ? int(backend->frame + 1 - buf->last) : 0;
+        auto buf = match->selected;
+        if (age) *age = buf && buf->last ? int(match->frame + 1 - buf->last) : 0;
         *out = buf;
     }
     return true;

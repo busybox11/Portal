@@ -108,10 +108,18 @@ pub fn request(capture: bool) {
 
 fn refresh_gain() {
     let scale = crate::android::backend::wayland::output_state::read_kwin_output_scale()
+        .or_else(read_hyprland_output_scale)
         .unwrap_or(1.0) as f32;
     if let Ok(mut gain) = GAIN.lock() {
         *gain = scale;
     }
+}
+
+fn read_hyprland_output_scale() -> Option<f64> {
+    let path = crate::core::config::rootfs().join("run/user/1000/portal-hyprland-scale");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: f64 = raw.trim().parse().ok()?;
+    (value.is_finite() && (0.5..=5.0).contains(&value)).then_some(value)
 }
 
 fn apply(capture: bool) {

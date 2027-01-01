@@ -12,9 +12,9 @@
 
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use super::protocol::{
     ScreenInfo, CTRL_MSG_FDS_READY, CTRL_MSG_PICKUP_FDS, CTRL_MSG_PRODUCER_HELLO,
@@ -49,6 +49,9 @@ pub struct Broker {
     slot: Arc<Mutex<Slot>>,
     deposit_ready: Arc<Condvar>,
     socket_path: PathBuf,
+    /// Accepted producer connections, so a stop can hang them up. The guest
+    /// only drops an output when its control socket closes.
+    producers: Arc<Mutex<Vec<Weak<UnixStream>>>>,
 }
 
 impl Broker {
@@ -61,7 +64,12 @@ impl Broker {
             })),
             deposit_ready: Arc::new(Condvar::new()),
             socket_path,
+            producers: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
     }
 
     pub fn set_screen(&self, screen: ScreenInfo) {
@@ -113,7 +121,20 @@ impl Broker {
 
     /// End `serve`'s wait for a producer, after its shutdown flag was set.
     pub fn wake(&self) {
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        let _ = UnixStream::connect(&self.socket_path);
+        self.deposit_ready.notify_all();
+    }
+
+    /// Hang up every producer connection. Their threads return, and the
+    /// guest sees the control socket close and drops the output.
+    pub fn shutdown_producers(&self) {
+        let streams: Vec<_> = match self.producers.lock() {
+            Ok(mut producers) => producers.drain(..).filter_map(|w| w.upgrade()).collect(),
+            Err(_) => return,
+        };
+        for stream in streams {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
         self.deposit_ready.notify_all();
     }
 
@@ -143,6 +164,11 @@ impl Broker {
                 Ok((stream, _)) => {
                     #[cfg(target_arch = "aarch64")]
                     crate::android::utils::hibernate::spare(&stream);
+                    let stream = Arc::new(stream);
+                    if let Ok(mut producers) = self.producers.lock() {
+                        producers.retain(|w| w.strong_count() > 0);
+                        producers.push(Arc::downgrade(&stream));
+                    }
                     let broker = self.clone();
                     let worker_shutdown = shutdown.clone();
                     std::thread::spawn(move || broker.serve_producer(stream, worker_shutdown));
@@ -165,15 +191,15 @@ impl Broker {
         }
         self.deposit_ready.notify_all();
         let _ = std::fs::remove_file(&self.socket_path);
+        self.shutdown_producers();
         Ok(())
     }
 
     fn serve_producer(
         &self,
-        stream: std::os::unix::net::UnixStream,
+        stream: Arc<UnixStream>,
         shutdown: Arc<std::sync::atomic::AtomicBool>,
     ) {
-        use std::os::unix::io::AsRawFd;
         let raw = stream.as_raw_fd();
         // Wrap without owning: the stream owns the fd. ManuallyDrop also
         // holds if the handshake panics, where a forget() after the call
@@ -225,6 +251,9 @@ impl Broker {
         // Serve PICKUP_FDS until the producer goes away.
         let mut last_served_gen: Option<u64> = None;
         loop {
+            if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
             let mut hdr = [0u8; 8];
             if sys::recv_all(fd, &mut hdr).is_err() {
                 return Ok(());
@@ -233,6 +262,8 @@ impl Broker {
             if msg_type != CTRL_MSG_PICKUP_FDS {
                 continue;
             }
+            // serve_pickup also returns once shutdown is set; going back to
+            // the blocking read then kept the connection open forever.
             self.serve_pickup(fd, shutdown, &mut last_served_gen)?;
         }
     }
@@ -385,6 +416,7 @@ impl Clone for Broker {
             slot: self.slot.clone(),
             deposit_ready: self.deposit_ready.clone(),
             socket_path: self.socket_path.clone(),
+            producers: self.producers.clone(),
         }
     }
 }

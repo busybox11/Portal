@@ -8,7 +8,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 
-use super::sys::{make_eventfd, now_ns};
+use super::sys::{eventfd_write, make_eventfd, now_ns};
 
 type FrameCallback64 = unsafe extern "C" fn(frame_time_nanos: i64, data: *mut libc::c_void);
 type VsyncCallback =
@@ -366,6 +366,85 @@ fn pump_thread_timer(
     }
 }
 
+fn pump_thread_external(
+    tick_fd: libc::c_int,
+    display_fd: libc::c_int,
+    running: Arc<AtomicBool>,
+    gate: VsyncGate,
+    period_ns: Arc<AtomicU64>,
+) {
+    let mut ticks: u64 = 0;
+    let mut last_log_ns = now_ns();
+    let mut last_display_ns = 0u64;
+    let mut next_tick_ns = now_ns();
+    while running.load(Ordering::Acquire) {
+        let period = period_ns.load(Ordering::Acquire).max(1);
+        let now = now_ns();
+        if next_tick_ns < now {
+            next_tick_ns = now;
+        }
+        let timeout_ms = if gate.armed.load(Ordering::Acquire) {
+            (next_tick_ns.saturating_sub(now).div_ceil(1_000_000) as i32).max(1)
+        } else {
+            250
+        };
+        let mut pfd = libc::pollfd {
+            fd: display_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if !running.load(Ordering::Acquire) {
+            break;
+        }
+        let from_display = if ready > 0 && pfd.revents & libc::POLLIN != 0 {
+            let mut value = 0u64;
+            unsafe { libc::read(display_fd, (&raw mut value).cast::<libc::c_void>(), 8) };
+            last_display_ns = now_ns();
+            true
+        } else {
+            false
+        };
+        if !gate.armed.load(Ordering::Acquire) {
+            continue;
+        }
+        let now = now_ns();
+        if !from_display && now < next_tick_ns {
+            continue;
+        }
+        // Presentation callbacks can drop to ~60 Hz while the panel stays at
+        // 180 Hz; fall back to the mode deadline when they lag behind.
+        let noted = gate.display_vsync_ns.load(Ordering::Acquire);
+        let vsync = if from_display && noted != 0 {
+            noted
+        } else {
+            now
+        };
+        let display_live =
+            last_display_ns != 0 && now.wrapping_sub(last_display_ns) < period.saturating_mul(3);
+        ticks += 1;
+        gate.vsync_ns.store(vsync, Ordering::Release);
+        if last_display_ns != 0 {
+            gate.observed_period_ns.store(period, Ordering::Release);
+        }
+        let one: u64 = 1;
+        unsafe { libc::write(tick_fd, (&raw const one).cast::<libc::c_void>(), 8) };
+        next_tick_ns = now.saturating_add(period);
+        if now.wrapping_sub(last_log_ns) >= 5_000_000_000 {
+            log::info!(
+                "anland.vsync alive ticks_5s={ticks} mode={}",
+                if display_live {
+                    "external-display-vsync"
+                } else {
+                    "external-display-timer"
+                }
+            );
+            ticks = 0;
+            last_log_ns = now;
+        }
+    }
+}
+
 /// External surfaces have their own cadence. A kernel timer can wake the
 /// render loop directly, without a second thread or handset-frame deadlines.
 struct DisplayTimer {
@@ -411,6 +490,10 @@ pub struct VsyncGate {
     /// The Choreographer pump's `ALooper` (0 before it exists).
     looper: Arc<Mutex<usize>>,
     timer: Option<Arc<DisplayTimer>>,
+    /// External-display period, retimed when the monitor mode changes.
+    period_ns: Option<Arc<AtomicU64>>,
+    /// Latest Presentation vsync, or 0 before the first display tick.
+    display_vsync_ns: Arc<AtomicU64>,
     /// `CLOCK_MONOTONIC` time of the latest tick's vsync (0 before the first).
     vsync_ns: Arc<AtomicU64>,
     /// A time at which `SurfaceFlinger` latches frames, from the latest tick
@@ -430,6 +513,8 @@ impl VsyncGate {
             armed: Arc::new(AtomicBool::new(true)),
             looper: Arc::new(Mutex::new(0)),
             timer: None,
+            period_ns: None,
+            display_vsync_ns: Arc::new(AtomicU64::new(0)),
             vsync_ns: Arc::new(AtomicU64::new(0)),
             deadline_ns: Arc::new(AtomicU64::new(0)),
             expected_present_ns: Arc::new(AtomicU64::new(0)),
@@ -491,8 +576,8 @@ impl VsyncGate {
     }
 
     pub fn set_refresh_millihz(&self, refresh_mhz: u32) {
+        let period = refresh_period_ns(refresh_mhz);
         if let Some(timer) = &self.timer {
-            let period = refresh_period_ns(refresh_mhz);
             if timer.period_ns.swap(period, Ordering::Relaxed) != period
                 && self.armed.load(Ordering::Acquire)
             {
@@ -500,6 +585,9 @@ impl VsyncGate {
                     log::warn!("anland.vsync could not retime display timer: {error}");
                 }
             }
+        }
+        if let Some(period_ns) = &self.period_ns {
+            period_ns.store(period, Ordering::Release);
         }
     }
 }
@@ -518,6 +606,7 @@ fn refresh_period_ns(refresh_mhz: u32) -> u64 {
 /// External displays use their own mode cadence and `BufferQueue` fences.
 pub struct VsyncPump {
     tick: Arc<OwnedFd>,
+    display_tick: Option<Arc<OwnedFd>>,
     gate: VsyncGate,
     running: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -559,12 +648,19 @@ impl VsyncPump {
         log::info!("anland.vsync mode={mode} period_ns={period_ns}");
         Ok(Self {
             tick,
+            display_tick: None,
             gate,
             running,
             handle: Some(handle),
             mode,
             period_ns,
         })
+    }
+
+    /// External clock driven by a secondary `Presentation`'s vsync callbacks,
+    /// falling back to the monitor mode deadline when callbacks slow down.
+    pub fn start_external_vsync(refresh_mhz: u32) -> io::Result<Self> {
+        Self::start_external_clock(refresh_period_ns(refresh_mhz))
     }
 
     fn start_display_timer(period_ns: u64) -> io::Result<Self> {
@@ -592,12 +688,58 @@ impl VsyncPump {
         log::info!("anland.vsync mode={mode} period_ns={period_ns}");
         Ok(Self {
             tick,
+            display_tick: None,
             gate,
             running: Arc::new(AtomicBool::new(true)),
             handle: None,
             mode,
             period_ns,
         })
+    }
+
+    fn start_external_clock(period_ns: u64) -> io::Result<Self> {
+        let tick = Arc::new(make_eventfd()?);
+        let display_tick = Arc::new(make_eventfd()?);
+        let period = Arc::new(AtomicU64::new(period_ns));
+        let gate = VsyncGate {
+            period_ns: Some(period.clone()),
+            ..VsyncGate::new()
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        let handle = {
+            let tick_fd = tick.as_raw_fd();
+            let display_fd = display_tick.as_raw_fd();
+            let running = running.clone();
+            let gate = gate.clone();
+            std::thread::Builder::new()
+                .name("anland-vsync-ext".into())
+                .spawn(move || pump_thread_external(tick_fd, display_fd, running, gate, period))
+                .map_err(|e| io::Error::other(e.to_string()))?
+        };
+        let mode = "external-display-vsync";
+        log::info!("anland.vsync mode={mode} period_ns={period_ns}");
+        Ok(Self {
+            tick,
+            display_tick: Some(display_tick),
+            gate,
+            running,
+            handle: Some(handle),
+            mode,
+            period_ns,
+        })
+    }
+
+    /// Lock secondary presentation to the monitor's own vsync. The software
+    /// timer stays as a fallback until the Presentation starts posting.
+    pub fn note_display_vsync(&self, frame_ns: u64) {
+        let Some(display_tick) = &self.display_tick else {
+            return;
+        };
+        let frame_ns = if frame_ns == 0 { now_ns() } else { frame_ns };
+        self.gate
+            .display_vsync_ns
+            .store(frame_ns, Ordering::Release);
+        let _ = eventfd_write(display_tick, 1);
     }
 
     pub fn tick_fd(&self) -> &OwnedFd {
@@ -618,6 +760,9 @@ impl VsyncPump {
 
     pub fn stop(mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(display_tick) = &self.display_tick {
+            let _ = eventfd_write(display_tick, 1);
+        }
         if let Some(h) = self.handle.take() {
             // Bounded by construction (250ms looper poll / 50ms timer step).
             let _ = h.join();
@@ -728,6 +873,25 @@ mod tests {
         assert_eq!(interval(), 8_333_333);
         gate.set_refresh_millihz(59_940);
         assert_eq!(interval(), 16_683_350);
+    }
+
+    #[test]
+    fn driven_external_clock_wakes_on_vsync_and_sleeps_disarmed() {
+        let pump = VsyncPump::start_external_vsync(60_000).unwrap();
+        assert_eq!(pump.mode(), "external-display-vsync");
+        let gate = pump.gate();
+        assert!(poll_readable(pump.tick_fd(), 40).unwrap());
+        let _ = eventfd_read(pump.tick_fd());
+        gate.set_armed(false);
+        gate.set_refresh_millihz(120_000);
+        while poll_readable(pump.tick_fd(), 0).unwrap() {
+            let _ = eventfd_read(pump.tick_fd());
+        }
+        assert!(!poll_readable(pump.tick_fd(), 30).unwrap());
+        gate.set_armed(true);
+        pump.note_display_vsync(1_000_000);
+        assert!(poll_readable(pump.tick_fd(), 40).unwrap());
+        pump.stop();
     }
 
     #[test]
