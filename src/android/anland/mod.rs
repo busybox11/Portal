@@ -29,6 +29,7 @@ pub mod consumer;
 pub mod flight;
 mod pacer;
 pub mod protocol;
+pub mod secondary;
 pub mod sys;
 pub mod trace;
 mod ubwc;

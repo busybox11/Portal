@@ -52,21 +52,36 @@ hl.monitor({
   scale = scale,
   transform = read_transform(),
 })
+hl.monitor({
+  output = "ANLAND-2",
+  mode = "preferred",
+  position = "auto-right",
+  scale = 1,
+})
 
-local function current_monitor()
+local function monitor_named(name)
   if not hl.get_monitors then return nil end
   for _, monitor in ipairs(hl.get_monitors()) do
-    if monitor.name == "ANLAND-1" then return monitor end
+    if monitor.name == name then return monitor end
   end
   return nil
 end
 
-local function current_scale()
-  local monitor = current_monitor()
+local function current_monitor()
+  return monitor_named("ANLAND-1")
+end
+
+local function current_scale_for(name)
+  local monitor = monitor_named(name)
   if monitor and monitor.scale and monitor.scale >= 0.5 and monitor.scale <= 5 then
     return monitor.scale
   end
-  return _G.portal_scale
+  if name == "ANLAND-1" then return _G.portal_scale end
+  return 1
+end
+
+local function current_scale()
+  return current_scale_for("ANLAND-1")
 end
 
 -- Brings floating windows back into view after the screen changed size.
@@ -78,10 +93,10 @@ if not fits then fit_windows = function() end end
 -- X11 games end up small or partly off the screen. A mode that also names a
 -- refresh rate some thousandths of a hertz higher, one step per rotation, is
 -- the same mode but gets announced.
-local function announced_mode(mode, t)
+local function announced_mode(mode, t, output_name)
   local size, hz = mode:match("^(%d+x%d+)@([%d.]+)$")
   if not size then
-    local monitor = current_monitor()
+    local monitor = monitor_named(output_name or "ANLAND-1")
     if mode ~= "preferred" or not monitor then return mode end
     size, hz = string.format("%dx%d", monitor.width, monitor.height), monitor.refresh_rate
   end
@@ -89,13 +104,16 @@ local function announced_mode(mode, t)
 end
 
 -- Called over Hyprland's IPC when the desktop moves to a screen of another
--- size or refresh rate (a monitor, a foldable's other screen) or rotates.
-function _G.portal_set_output(mode, t)
+-- size or refresh rate (a monitor, a foldable's other screen), rotates, or
+-- attaches an extended display (ANLAND-2).
+function _G.portal_set_output(mode, t, output_name)
+  output_name = output_name or "ANLAND-1"
   t = tonumber(t) or 0
   if t < 0 or t > 3 then t = 0 end
   t = math.floor(t)
-  hl.monitor({ output = "ANLAND-1", mode = announced_mode(mode, t), position = "auto", scale = current_scale(), transform = t })
-  fit_windows("ANLAND-1")
+  local pos = output_name == "ANLAND-1" and "auto" or "auto-right"
+  hl.monitor({ output = output_name, mode = announced_mode(mode, t, output_name), position = pos, scale = current_scale_for(output_name), transform = t })
+  fit_windows(output_name)
 end
 
 -- Called by Portal's scale helper: each screen keeps a scale of its own.
@@ -173,11 +191,21 @@ hl.monitor({
   scale = scale,
   transform = read_transform(),
 })
+hl.monitor({
+  output = "ANLAND-2",
+  mode = "preferred",
+  position = "auto-right",
+  scale = 1,
+})
 hl.config({
   -- Android's density gives scales such as 2.23333 that don't divide the mode.
   debug = { disable_scale_checks = true },
   -- Anland composites the cursor into the frame; it has no cursor plane.
   cursor = { no_hardware_cursors = true },
+  -- Pin built-in stylus input to the tablet screen when extended.
+  input = {
+    tablet = { output = "ANLAND-1" },
+  },
   -- Shells blank the output when idle. Android still sends input then, so any
   -- touch, pointer or key has to bring the picture back.
   misc = { mouse_move_enables_dpms = true, key_press_enables_dpms = true },

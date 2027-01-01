@@ -285,6 +285,15 @@ struct ActiveGen {
 }
 
 struct Inner {
+    /// True for the primary desktop output (`ANLAND-1`), false for a
+    /// secondary extended display (`ANLAND-2`). Secondary outputs never mutate
+    /// process-global readiness, display-mode, transform, or pointer-capture
+    /// state.
+    is_primary: bool,
+    /// Per-session damage-hint liveness. Primary mirrors this into
+    /// [`DAMAGE_LIVE`] so session-end notifications without a live session
+    /// keep working; secondary outputs read and write only their own flag.
+    damage_live: AtomicBool,
     /// The current Android presentation surface. This is `None` while the
     /// Activity is suspended. It is never read by a surface-bound worker
     /// unless `window_live` is true and the worker has been started for that
@@ -448,10 +457,25 @@ fn note_rendered_frame(inner: &Inner, streak: &mut (u64, u64), now: u64) {
     }
 }
 
+fn damage_live(inner: &Inner) -> bool {
+    if inner.is_primary {
+        DAMAGE_LIVE.load(Ordering::Acquire)
+    } else {
+        inner.damage_live.load(Ordering::Acquire)
+    }
+}
+
+fn set_damage_live(inner: &Inner, live: bool) {
+    inner.damage_live.store(live, Ordering::Release);
+    if inner.is_primary {
+        DAMAGE_LIVE.store(live, Ordering::Release);
+    }
+}
+
 fn kick_input(inner: &Arc<Inner>) {
     // Startup, reconnection, software rendering and a session without hints
     // retain their longer deadlines. kick() never shortens another deadline.
-    let ms = if !inner.software_gl && DAMAGE_LIVE.load(Ordering::Acquire) {
+    let ms = if !inner.software_gl && damage_live(inner) {
         inner.hinted_input_ms.load(Ordering::Relaxed)
     } else {
         INPUT_BURST_MS
@@ -503,6 +527,7 @@ pub struct AnlandConfig {
     pub height: u32,
     pub refresh_mhz: u32,
     pub external_display: bool,
+    pub is_primary: bool,
     pub socket_path: std::path::PathBuf,
 }
 
@@ -555,6 +580,7 @@ fn set_window_geometry(
     w: u32,
     h: u32,
     previous: Option<(u32, u32, u32)>,
+    is_primary: bool,
 ) -> Result<u32, String> {
     let hint = unsafe { anw.transform_hint(window) };
     let mut transform = wanted_buffer_transform(hint);
@@ -567,20 +593,22 @@ fn set_window_geometry(
     // went. [`fresh_transform`] corrects a wrong side before anything is
     // drawn; one that slips through still shows upright, because the buffer
     // transform says how the buffers lie.
-    if let Some((old_w, old_h, old_transform)) = previous {
-        let sides_swapped = w != h && old_w == h && old_h == w;
-        if sides_swapped && quarter(transform) == quarter(old_transform) {
-            transform = if quarter(old_transform) {
-                BUFFER_TRANSFORM_NONE
-            } else {
-                LAST_QUARTER_TRANSFORM.load(Ordering::Relaxed)
-            };
+    if is_primary {
+        if let Some((old_w, old_h, old_transform)) = previous {
+            let sides_swapped = w != h && old_w == h && old_h == w;
+            if sides_swapped && quarter(transform) == quarter(old_transform) {
+                transform = if quarter(old_transform) {
+                    BUFFER_TRANSFORM_NONE
+                } else {
+                    LAST_QUARTER_TRANSFORM.load(Ordering::Relaxed)
+                };
+            }
         }
     }
     if tuning_value("prerotate") == Some(0) {
         transform = BUFFER_TRANSFORM_NONE;
     }
-    if quarter(transform) {
+    if is_primary && quarter(transform) {
         LAST_QUARTER_TRANSFORM.store(transform, Ordering::Relaxed);
     }
     if unsafe { anw.set_buffers_transform(window, transform) } != 0 {
@@ -679,7 +707,7 @@ fn configure_window(
             cfg.width,
             cfg.height
         );
-        let transform = set_window_geometry(window, anw, w, h, None)?;
+        let transform = set_window_geometry(window, anw, w, h, None, cfg.is_primary)?;
         let requested_ubwc = ubwc::request_usage(anw, window, use_ubwc, "configure");
         let min_undequeued = unsafe { anw.query_min_undequeued(window) }?;
         let total = window_buffer_count(min_undequeued, cfg.external_display);
@@ -700,11 +728,19 @@ fn configure_window(
 }
 
 impl AnlandSession {
+    fn thread_name(inner: &Inner, base: &str) -> String {
+        if inner.is_primary {
+            base.into()
+        } else {
+            format!("{base}-secondary")
+        }
+    }
+
     fn spawn_broker_thread(inner: &Arc<Inner>) -> Result<JoinHandle<()>, String> {
         let broker = inner.broker.clone();
         let shutdown = inner.broker_stop.clone();
         thread::Builder::new()
-            .name("anland-broker".into())
+            .name(Self::thread_name(inner, "anland-broker"))
             .spawn(move || {
                 if let Err(error) = broker.serve(shutdown) {
                     log::warn!("anland.broker serve ended: {error}");
@@ -746,6 +782,22 @@ impl AnlandSession {
         window_holder: Arc<winit::window::Window>,
         cfg: &AnlandConfig,
     ) -> Result<Self, String> {
+        unsafe { Self::start_raw(window, Some(window_holder), cfg) }
+    }
+
+    /// Take over `window` for zero-copy GPU presentation with an optional
+    /// winit window holder (`None` for secondary extended displays backed by
+    /// an Android `Presentation`).
+    ///
+    /// # Safety
+    ///
+    /// `window` must be a valid, current `ANativeWindow*`, and the caller
+    /// must call [`Self::stop`] while it is still valid.
+    pub unsafe fn start_raw(
+        window: *mut c_void,
+        window_holder: Option<Arc<winit::window::Window>>,
+        cfg: &AnlandConfig,
+    ) -> Result<Self, String> {
         let anw = unsafe { AnwApi::load() }?;
         if let Some(parent) = cfg.socket_path.parent() {
             std::fs::create_dir_all(parent)
@@ -777,7 +829,11 @@ impl AnlandSession {
                 return Err(format!("input eventfd: {error}"));
             }
         };
-        let vsync = match vsync::VsyncPump::start(cfg.refresh_mhz, cfg.external_display) {
+        let vsync = match if cfg.external_display && !cfg.is_primary {
+            vsync::VsyncPump::start_external_vsync(cfg.refresh_mhz)
+        } else {
+            vsync::VsyncPump::start(cfg.refresh_mhz, cfg.external_display)
+        } {
             Ok(vsync) => vsync,
             Err(error) => {
                 unsafe { anw::release(window, &anw) };
@@ -789,6 +845,8 @@ impl AnlandSession {
         // This session converges as surface generation 1; rotations mint 2+.
         let surface_epoch = surface_geometry::mint_surface_epoch();
         let inner = Arc::new(Inner {
+            is_primary: cfg.is_primary,
+            damage_live: AtomicBool::new(false),
             window: Mutex::new(Some(window)),
             anw,
             broker,
@@ -873,7 +931,7 @@ impl AnlandSession {
             broker_thread: Some(broker_thread),
             damage_thread,
             damage_socket: damage_socket_path(&cfg.socket_path),
-            window_holder: Some(window_holder),
+            window_holder,
         };
         if let Err(error) = session.start_surface_threads() {
             session.stop();
@@ -891,7 +949,10 @@ impl AnlandSession {
         log::info!("anland.qpainter_path=disabled (Smithay SHM upload not used in Anland mode)");
         // Session-start burst covers window mapping + startup animation;
         // the loop then lapses to heartbeat unless input/work sustains it.
-        kick(&inner, START_BURST_MS);
+        // Secondary outputs have no producer on start and kick on BUFS_READY.
+        if cfg.is_primary {
+            kick(&inner, START_BURST_MS);
+        }
         session.log_pacing();
         Ok(session)
     }
@@ -899,7 +960,7 @@ impl AnlandSession {
     fn start_surface_threads(&mut self) -> Result<(), String> {
         let inner = self.inner.clone();
         let render_thread = thread::Builder::new()
-            .name("anland-render".into())
+            .name(Self::thread_name(&inner, "anland-render"))
             .spawn({
                 let inner = inner.clone();
                 move || render_loop(inner)
@@ -908,7 +969,7 @@ impl AnlandSession {
         self.render_thread = Some(render_thread);
 
         let event_thread = thread::Builder::new()
-            .name("anland-event".into())
+            .name(Self::thread_name(&inner, "anland-event"))
             .spawn(move || event_loop(inner))
             .map_err(|e| format!("spawn event thread: {e}"))?;
         self.event_thread = Some(event_thread);
@@ -984,7 +1045,11 @@ impl AnlandSession {
             refresh: cfg.refresh_mhz,
         });
 
-        let vsync = match vsync::VsyncPump::start(cfg.refresh_mhz, cfg.external_display) {
+        let vsync = match if cfg.external_display && !cfg.is_primary {
+            vsync::VsyncPump::start_external_vsync(cfg.refresh_mhz)
+        } else {
+            vsync::VsyncPump::start(cfg.refresh_mhz, cfg.external_display)
+        } {
             Ok(vsync) => vsync,
             Err(error) => {
                 self.suspend_surface();
@@ -1518,6 +1583,13 @@ impl AnlandSession {
         *self.inner.screen.lock().unwrap()
     }
 
+    /// Drive this session from the Presentation display's vsync when one is posted.
+    pub fn note_display_vsync(&self, frame_ns: u64) {
+        if let Some(pump) = self.inner.vsync.lock().unwrap().as_ref() {
+            pump.note_display_vsync(frame_ns);
+        }
+    }
+
     /// Native-window epoch minted at each surface attachment (stale-event
     /// rejection). Zero means the persistent session is surface-suspended.
     pub fn surface_epoch(&self) -> u64 {
@@ -1674,6 +1746,7 @@ impl AnlandSession {
             w,
             h,
             Some((old_w, old_h, old_transform)),
+            inner.is_primary,
         )?;
         inner.buffer_transform.store(transform, Ordering::Release);
         inner.transform_mismatches.store(0, Ordering::Release);
@@ -1724,8 +1797,20 @@ impl AnlandSession {
     /// also tears down the persistent broker/listener. Normal Android
     /// suspend/resume must never call this method.
     pub fn stop(mut self) {
-        self.suspend_surface();
         let inner = self.inner.clone();
+        if !inner.is_primary {
+            // A second display went away. Remove its socket and hang up the
+            // producer before the surface goes: the guest treats a hangup
+            // while the socket still exists as a rebind and kept the output.
+            if let Some(h) = self.broker_thread.take() {
+                inner.broker_stop.store(true, Ordering::Release);
+                inner.broker.wake();
+                join_surface_thread(h, "broker");
+            }
+            let _ = std::fs::remove_file(inner.broker.socket_path());
+            inner.broker.shutdown_producers();
+        }
+        self.suspend_surface();
         inner.running.store(false, Ordering::Release);
         if let Some(h) = self.broker_thread.take() {
             inner.broker_stop.store(true, Ordering::Release);
@@ -1737,6 +1822,10 @@ impl AnlandSession {
             let _ = std::os::unix::net::UnixDatagram::unbound()
                 .and_then(|socket| socket.send_to(&[0], &self.damage_socket));
             join_surface_thread(h, "damage");
+        }
+        if !inner.is_primary {
+            let _ = std::fs::remove_file(&self.damage_socket);
+            let _ = std::fs::remove_file(inner.broker.socket_path());
         }
         let (q, f, b, fb) = (
             inner.frames_queued.load(Ordering::Relaxed),
@@ -2105,7 +2194,7 @@ fn enter_fallback(inner: &Arc<Inner>, expected: u64, reason: &str) {
     // The producer went away or stalled: a restarted KWin has yet to show that
     // it sends hints. Silence from a running KWin stays live on purpose: a
     // static screen sends none.
-    DAMAGE_LIVE.store(false, Ordering::Release);
+    set_damage_live(inner, false);
     if inner.running.load(Ordering::Acquire) && inner.window_live.load(Ordering::Acquire) {
         if fallback_ubwc {
             log::warn!(
@@ -2359,8 +2448,24 @@ fn follow_refresh_target(inner: &Arc<Inner>, vsync: &vsync::VsyncGate, external_
 
 /// Host path of the `KWin` damage-hint socket (guest `/tmp/anland/damage.sock`
 /// through the same bind as the broker socket).
+/// Host path of the `KWin`/Aquamarine damage-hint socket (guest
+/// `/tmp/anland/damage.sock` for `display.sock`, or
+/// `/tmp/anland/damage-<suffix>.sock` for `display-<suffix>.sock`).
 fn damage_socket_path(broker_socket: &std::path::Path) -> std::path::PathBuf {
-    broker_socket.with_file_name("damage.sock")
+    let damage_name = match broker_socket.file_name().and_then(|n| n.to_str()) {
+        Some(name) => {
+            if let Some(suffix) = name
+                .strip_prefix("display-")
+                .and_then(|s| s.strip_suffix(".sock"))
+            {
+                format!("damage-{suffix}.sock")
+            } else {
+                "damage.sock".into()
+            }
+        }
+        None => "damage.sock".into(),
+    };
+    broker_socket.with_file_name(damage_name)
 }
 
 /// Bind the damage-hint socket and start its listener. Failure is logged and
@@ -2386,9 +2491,10 @@ fn spawn_damage_listener(
         log::warn!("anland.damage listener timeout setup failed: {error}");
         return None;
     }
+    let name = AnlandSession::thread_name(inner, "anland-damage");
     let inner = inner.clone();
     thread::Builder::new()
-        .name("anland-damage".into())
+        .name(name)
         .spawn(move || damage_listener(inner, socket))
         .map_err(|error| log::warn!("anland.damage listener thread failed: {error}"))
         .ok()
@@ -2417,8 +2523,11 @@ fn damage_listener(inner: Arc<Inner>, socket: std::os::unix::net::UnixDatagram) 
         };
         let count = match received {
             Ok(count) => {
+                if !inner.running.load(Ordering::Acquire) {
+                    break;
+                }
                 recv_failures = 0;
-                DAMAGE_LIVE.store(true, Ordering::Release);
+                set_damage_live(&inner, true);
                 count
             }
             Err(error)
@@ -2439,7 +2548,7 @@ fn damage_listener(inner: Arc<Inner>, socket: std::os::unix::net::UnixDatagram) 
                 continue;
             }
             Err(error) => {
-                DAMAGE_LIVE.store(false, Ordering::Release);
+                set_damage_live(&inner, false);
                 // Never give up: without hints, frame-callback clients drop
                 // to the idle heartbeat for the rest of the session.
                 // Logged once per error streak: a dead socket must not
@@ -2477,7 +2586,7 @@ fn damage_listener(inner: Arc<Inner>, socket: std::os::unix::net::UnixDatagram) 
             log_ns = now;
         }
     }
-    DAMAGE_LIVE.store(false, Ordering::Release);
+    set_damage_live(&inner, false);
     log::info!("anland.damage listener stopped hints={hints}");
 }
 
@@ -2647,9 +2756,17 @@ fn render_loop(inner: Arc<Inner>) {
             thread::sleep(Duration::from_millis(5));
             continue;
         }
+        let awaiting = awaiting_producer(
+            cur_gen,
+            inner.connected_gen.lock().unwrap().as_ref().copied(),
+        );
+        if awaiting {
+            vsync_gate.set_armed(false);
+        }
         let now = sys::now_ns();
-        let demanding = inner.demand_until_ns.load(Ordering::Acquire) > now
-            || inner.damage_pending.load(Ordering::Acquire);
+        let demanding = !awaiting
+            && (inner.demand_until_ns.load(Ordering::Acquire) > now
+                || inner.damage_pending.load(Ordering::Acquire));
         let timeout_ms = if demanding { 50 } else { 500 };
         let (tick_ready, wake_ready) = match sys::poll_two(&tick, &wake, timeout_ms) {
             Ok(v) => v,
@@ -2665,6 +2782,13 @@ fn render_loop(inner: Arc<Inner>) {
         if wake_ready {
             drain_fd(&wake);
         }
+        if awaiting_producer(
+            cur_gen,
+            inner.connected_gen.lock().unwrap().as_ref().copied(),
+        ) {
+            vsync_gate.set_armed(false);
+            continue;
+        }
         let now = sys::now_ns();
         let burst = inner.demand_until_ns.load(Ordering::Acquire) > now;
         // An unserved hint outlives its burst: the client that sent it waits
@@ -2677,7 +2801,9 @@ fn render_loop(inner: Arc<Inner>) {
         // just to skip. The heartbeat below runs off the poll timeout, and a
         // kick selects at once and re-arms the ticks for the next frame.
         vsync_gate.set_armed(demanding || deferred);
-        follow_refresh_target(&inner, &vsync_gate, external_display);
+        if inner.is_primary {
+            follow_refresh_target(&inner, &vsync_gate, external_display);
+        }
         let nominal_period_ns =
             1_000_000_000_000 / u64::from(inner.refresh_mhz.load(Ordering::Acquire).max(1));
         let period_ns = if external_display {
@@ -2701,7 +2827,7 @@ fn render_loop(inner: Arc<Inner>) {
         // Window-level display-mode request follows interactive demand (plus
         // a short hold so bursty input does not flap Android's mode choice),
         // then content that keeps playing by itself.
-        {
+        if inner.is_primary {
             use crate::android::utils::display_mode_request::{request, Refresh};
             let peak = if external_display {
                 demanding
@@ -3203,8 +3329,10 @@ fn render_loop(inner: Arc<Inner>) {
         } else {
             trace::counter(c"anland.queuedSelection", select_id);
             inner.frames_queued.fetch_add(1, Ordering::Relaxed);
-            let screen = *inner.screen.lock().unwrap();
-            crate::android::utils::desktop_frames::rendered_on(window, screen);
+            if inner.is_primary {
+                let screen = *inner.screen.lock().unwrap();
+                crate::android::utils::desktop_frames::rendered_on(window, screen);
+            }
             let queued_ns = sys::now_ns();
             note_rendered_frame(&inner, &mut frame_streak, queued_ns);
             frames_since_drain = frames_since_drain.saturating_add(1);
@@ -3263,7 +3391,7 @@ fn render_loop(inner: Arc<Inner>) {
                     false
                 }
             };
-            if should_mark {
+            if inner.is_primary && should_mark {
                 let bufs = inner.buffers.lock().map_or(0, |b| b.len());
                 crate::android::diagnostics::mark_plasma_frame_presented_for_generation_with_evidence(
                     bufs,
@@ -3286,6 +3414,12 @@ fn render_loop(inner: Arc<Inner>) {
                 // Latch native readiness for Compose. The live Anland surface
                 // keeps running beneath the setup veil until the final swipe.
                 crate::android::utils::compose_overlay::notify_desktop_ready_cached();
+            } else if should_mark {
+                let (csw, csh) = *inner.screen.lock().unwrap();
+                log::info!(
+                    "anland.secondary ready first_frame={} screen={csw}x{csh}",
+                    if fenced { "fenced" } else { "bare" },
+                );
             }
             let n = inner.frames_queued.load(Ordering::Relaxed);
             if n == 1 || n.is_multiple_of(7200) {
@@ -3636,7 +3770,9 @@ fn event_loop(inner: Arc<Inner>) {
             cur_gen = gen_id;
             cur_data = None;
             // KWin resends an active lock to the new connection.
-            crate::android::utils::pointer_capture::request(false);
+            if inner.is_primary {
+                crate::android::utils::pointer_capture::request(false);
+            }
             if gen_id != 0 {
                 let dup = inner
                     .gen
@@ -3654,7 +3790,7 @@ fn event_loop(inner: Arc<Inner>) {
         match sys::poll_readable(data, 500) {
             Ok(true) => {}
             Ok(false) => {
-                present_without_hints(&inner);
+                present_without_hints(&inner, cur_gen);
                 continue;
             }
             Err(_) => {
@@ -3703,7 +3839,7 @@ fn event_loop(inner: Arc<Inner>) {
             OUTPUT_TYPE_SET_CONSUMER_VAR => {
                 let (var, value) = ev.consumer_var();
                 log::info!("anland.event set-consumer-var var={var} value={value}");
-                if var == CONSUMER_VAR_CAPTURE_MOUSE {
+                if var == CONSUMER_VAR_CAPTURE_MOUSE && inner.is_primary {
                     crate::android::utils::pointer_capture::request(value != 0);
                 }
             }
@@ -3715,19 +3851,61 @@ fn event_loop(inner: Arc<Inner>) {
             }
         }
     }
-    crate::android::utils::pointer_capture::request(false);
+    if inner.is_primary {
+        crate::android::utils::pointer_capture::request(false);
+    }
     log::info!("anland.event thread stopped");
+}
+
+/// Whether a non-zero producer generation has not yet finished its `BUFS_READY`
+/// handshake, so display ticks stay disarmed until it connects.
+fn awaiting_producer(cur_gen: u64, connected_gen: Option<u64>) -> bool {
+    cur_gen != 0 && connected_gen != Some(cur_gen)
 }
 
 /// Without repaint hints nothing says when the picture changed, so keep asking
 /// for frames. `KWin` draws nothing for one that has no damage.
-fn present_without_hints(inner: &Inner) {
-    if DAMAGE_LIVE.load(Ordering::Acquire) {
+fn present_without_hints(inner: &Inner, cur_gen: u64) {
+    if cur_gen == 0
+        || awaiting_producer(
+            cur_gen,
+            inner.connected_gen.lock().unwrap().as_ref().copied(),
+        )
+    {
+        return;
+    }
+    if damage_live(inner) {
         return;
     }
     let until = sys::now_ns().wrapping_add(UNHINTED_BURST_NS);
     if wake::extend_demand_until(&inner.demand_until_ns, until) {
         log::info!("anland.demand no repaint hints; presenting continuously");
         let _ = sys::eventfd_write(&inner.wake, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{awaiting_producer, damage_socket_path};
+    use std::path::Path;
+
+    #[test]
+    fn awaiting_producer_only_waits_for_unconnected_nonzero_gen() {
+        assert!(!awaiting_producer(0, None));
+        assert!(awaiting_producer(1, None));
+        assert!(!awaiting_producer(1, Some(1)));
+        assert!(awaiting_producer(2, Some(1)));
+    }
+
+    #[test]
+    fn maps_primary_and_secondary_damage_sockets() {
+        assert_eq!(
+            damage_socket_path(Path::new("/tmp/anland/display.sock")),
+            Path::new("/tmp/anland/damage.sock")
+        );
+        assert_eq!(
+            damage_socket_path(Path::new("/tmp/anland/display-1.sock")),
+            Path::new("/tmp/anland/damage-1.sock")
+        );
     }
 }

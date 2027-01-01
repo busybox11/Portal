@@ -210,7 +210,7 @@ open class PortalActivity : GameActivity() {
 
     /** What comes before the views of the window the desktop is in: this one, or an [AppWindowActivity]. */
     internal fun interceptKey(event: KeyEvent): Boolean = !HardwareKeys.staysWithAndroid(event.keyCode) && (
-        DisplaySetup.dispatchKey(event) || SessionControls.onShortcut(event) || SessionControls.onBackKey(event) || TouchControls.dispatchUtilityKey(event) || dispatchMouseSideButton(event) || TouchControls.onBackKey(event) || GamepadBridge.dispatchKey(event))
+        extendedDesktop.onKeyEvent(event) || DisplaySetup.dispatchKey(event) || SessionControls.onShortcut(event) || SessionControls.onBackKey(event) || TouchControls.dispatchUtilityKey(event) || dispatchMouseSideButton(event) || TouchControls.onBackKey(event) || GamepadBridge.dispatchKey(event))
 
     /**
      * Android sends a mouse's side buttons as Back/Forward keys rather than
@@ -350,7 +350,7 @@ open class PortalActivity : GameActivity() {
         interceptMotion(event) || super.dispatchGenericMotionEvent(event)
 
     internal fun interceptMotion(event: MotionEvent): Boolean =
-        offerToCursorShield(event) || dispatchCaptured(event) || GamepadBridge.dispatchMotion(event)
+        offerToCursorShield(event) || dispatchCaptured(event) || extendedDesktop.dispatchPointer(event) || GamepadBridge.dispatchMotion(event)
 
     // Debug A/B. Request only for a finger stream, never for the pen or
     // captured pointer. Android resets this request at the end of the stream.
@@ -361,6 +361,8 @@ open class PortalActivity : GameActivity() {
 
     internal fun interceptTouch(event: MotionEvent, window: Window): Boolean {
         if (offerToCursorShield(event)) return true
+        extendedDesktop.onTouchDown(event)
+        extendedDesktop.reclaimDesktopPointer(event)
         if (rawFinger && event.actionMasked == MotionEvent.ACTION_DOWN &&
             event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
             !SessionControls.blocksDesktopInput()
@@ -383,7 +385,7 @@ open class PortalActivity : GameActivity() {
     // A captured mouse reports as SOURCE_MOUSE_RELATIVE, a trackball-class
     // source, which reaches the activity here when no view consumed it.
     override fun dispatchTrackballEvent(event: MotionEvent): Boolean =
-        dispatchCaptured(event) || super.dispatchTrackballEvent(event)
+        dispatchCaptured(event) || extendedDesktop.dispatchPointer(event) || super.dispatchTrackballEvent(event)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -433,6 +435,15 @@ open class PortalActivity : GameActivity() {
             when (val display = intent.getStringExtra(EXTRA_DEBUG_DISPLAY)?.toIntOrNull()) {
                 null -> if (setup) DisplaySetup.previewNext = true
                 else -> if (setup) DisplaySetup.preview(this, display) else portalDisplays.moveTo(display)
+            }
+            when (val extend = intent.getStringExtra("portal_extend_display")?.toIntOrNull()) {
+                null -> Unit
+                -1 -> endExtendedDesktop()
+                else -> {
+                    val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
+                    val target = dm?.getDisplay(extend)
+                    if (target != null) extendDesktop(target)
+                }
             }
         }
         // Return to phone in the notification. A moved activity is already
@@ -559,6 +570,7 @@ open class PortalActivity : GameActivity() {
     }
 
     override fun onPause() {
+        extendedDesktop.cancelRecapture()
         AppUpdateInstaller.onActivityPaused(this)
         if (appWindow == null) {
             if (presentation == null) cover.remember(mSurfaceView)
@@ -587,6 +599,7 @@ open class PortalActivity : GameActivity() {
      */
     override fun onDestroy() {
         Log.i(TAG, "Activity destroyed (finishing=$isFinishing); ending the process")
+        endExtendedDesktop()
         TouchControls.detach()
         FunctionKeyStrip.detach()
         SessionService.endProcess(this)
@@ -677,7 +690,31 @@ open class PortalActivity : GameActivity() {
         private set
     // UI thread only. A synthetic release after capture loss must never
     // inherit a previous sample's time.
-    private var capturedTimeNs = 0L
+    internal var capturedTimeNs = 0L
+        private set
+
+    internal inline fun withCapturedTime(event: MotionEvent, block: () -> Boolean): Boolean {
+        capturedTimeNs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            event.eventTimeNanos
+        } else {
+            event.eventTime * 1_000_000L
+        }
+        return try {
+            block()
+        } finally {
+            capturedTimeNs = 0L
+        }
+    }
+
+    internal fun dispatchCapturedMotion(dx: Float, dy: Float) =
+        nativeCapturedMotion(dx, dy, capturedTimeNs)
+
+    internal fun dispatchCapturedButton(code: Int, down: Boolean) =
+        nativeCapturedButton(code, down, capturedTimeNs)
+
+    internal fun dispatchCapturedWheel(h: Float, v: Float) =
+        nativeCapturedWheel(h, v, capturedTimeNs)
+
     private val capturedPointer = CapturedDesktopPointer(
         { dx, dy -> nativeCapturedMotion(dx, dy, capturedTimeNs) },
         { code, down -> nativeCapturedButton(code, down, capturedTimeNs) },
@@ -784,7 +821,10 @@ open class PortalActivity : GameActivity() {
     // through the same callbacks, so every renderer just sees a new window.
     // The phone's SurfaceView stays (it holds the IME connection) under the
     // touchpad.
-    @Volatile private var presentation: DesktopPresentation? = null
+    @Volatile internal var presentation: DesktopPresentation? = null
+        private set
+    private val extendedDesktop = ExtendedDesktop(this)
+    internal val extendedDisplayId: Int? get() = extendedDesktop.displayId
     private var presentedPad: PresentedDesktopPad? = null
     /** The touchpad page after the desktop came back, until the desktop shows through it here. */
     private var leavingPad: PresentedDesktopPad? = null
@@ -937,6 +977,12 @@ open class PortalActivity : GameActivity() {
         desktopDisplayChanged()
     }
 
+    /** Extends the desktop onto [display] as `ANLAND-2` alongside `ANLAND-1`. */
+    internal fun extendDesktop(display: Display): Boolean = extendedDesktop.extend(display)
+
+    /** Closes the secondary extended display (`ANLAND-2`) synchronously. */
+    internal fun endExtendedDesktop() = extendedDesktop.end()
+
     private fun dismissPresentation(ending: DesktopPresentation) {
         if (nativeHolder === ending.holder) releaseNativeSurface()
         try {
@@ -952,7 +998,7 @@ open class PortalActivity : GameActivity() {
         overlayHost().removeView(pad)
     }
 
-    private fun desktopDisplayChanged() {
+    internal fun desktopDisplayChanged() {
         DesktopControlActivity.displayChanged()
         SessionService.refreshNotification()
     }
@@ -990,10 +1036,13 @@ open class PortalActivity : GameActivity() {
         return Math.round(rate * 1000f)
     }
 
-    private fun applyPointerCapture() {
+    internal fun wantsPointerCapture(): Boolean =
+        pointerCaptureWanted || extendedDesktop.needsAndroidCapture()
+
+    internal fun applyPointerCapture() {
         if (presentation != null) return
         val view = desktopWindow.decorView
-        if (pointerCaptureWanted && !SessionControls.blocksDesktopInput()) {
+        if (wantsPointerCapture() && !SessionControls.blocksDesktopInput()) {
             if (hasWindowFocus() && !view.hasPointerCapture()) view.requestPointerCapture()
         } else if (view.hasPointerCapture()) {
             view.releasePointerCapture()
@@ -1126,12 +1175,12 @@ open class PortalActivity : GameActivity() {
         // A stopped desktop has nothing to stay awake for, and may sit there for hours.
         val keepOn = !RecoveryScreen.isShowing() && (!useAndroidScreenTimeout || screenInhibition.active)
         // A presented desktop's window too: after Home it is the only one on screen.
-        for (target in listOfNotNull(window, appWindow?.window, presentation?.window)) {
+        for (target in listOfNotNull(window, appWindow?.window, presentation?.window, extendedDesktop.window())) {
             if (keepOn) target.addFlags(flag) else target.clearFlags(flag)
         }
     }
 
-    private fun applyDesktopPointerIcon() {
+    internal fun applyDesktopPointerIcon() {
         // Plasma draws the desktop cursor. TYPE_NULL only changes Android's icon.
         mSurfaceView?.pointerIcon = if (androidCursorHidden && !ComposeOverlay.isShowing()) {
             PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
@@ -1156,21 +1205,26 @@ open class PortalActivity : GameActivity() {
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
         super.onPointerCaptureChanged(hasCapture)
-        Log.i(TAG, "pointer capture=$hasCapture (wanted=$pointerCaptureWanted)")
+        Log.i(TAG, "pointer capture=$hasCapture (wanted=$pointerCaptureWanted extended=${extendedDesktop.pointerCapture})")
         if (!hasCapture) capturedPointer.releaseHeldButtons()
         capturedPointer.reset()
+        extendedDesktop.onPointerCaptureChanged(hasCapture)
     }
+
+    internal fun dispatchExtendedPointer(event: MotionEvent): Boolean = extendedDesktop.dispatchPointer(event)
+
+    internal fun noteSecondaryVsync(frameTimeNs: Long) = nativeSecondaryVsync(frameTimeNs)
+    internal fun secondarySurfaceCreated(surface: android.view.Surface, refreshHz: Float) =
+        nativeSecondarySurfaceCreated(surface, refreshHz)
+    internal fun secondarySurfaceChanged(surface: android.view.Surface, width: Int, height: Int, refreshHz: Float) =
+        nativeSecondarySurfaceChanged(surface, width, height, refreshHz)
+    internal fun secondarySurfaceDestroyed() = nativeSecondarySurfaceDestroyed()
 
     /** Captured mouse/touchpad input goes straight to the Anland session. */
     internal fun dispatchCaptured(event: MotionEvent): Boolean {
         if (presentation != null || DisplaySetup.isShowing() || !desktopWindow.decorView.hasPointerCapture()) return false
-        capturedTimeNs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            event.eventTimeNanos
-        } else event.eventTime * 1_000_000L
-        return try {
+        return withCapturedTime(event) {
             capturedPointer.dispatch(event)
-        } finally {
-            capturedTimeNs = 0L
         }
     }
 
@@ -1303,7 +1357,7 @@ open class PortalActivity : GameActivity() {
         }
     }
 
-    private val refreshHandler = Handler(Looper.getMainLooper())
+    internal val refreshHandler = Handler(Looper.getMainLooper())
 
     /**
      * Releasing the request normally lets the system drop an idle panel to
@@ -1484,6 +1538,10 @@ open class PortalActivity : GameActivity() {
         @JvmStatic private external fun nativeCapturedButton(code: Int, pressed: Boolean, timeNs: Long)
         // Android axis values: vertical > 0 is wheel up, horizontal > 0 is right.
         @JvmStatic private external fun nativeCapturedWheel(horizontal: Float, vertical: Float, timeNs: Long)
+        @JvmStatic private external fun nativeSecondarySurfaceCreated(surface: android.view.Surface, refreshHz: Float)
+        @JvmStatic private external fun nativeSecondarySurfaceChanged(surface: android.view.Surface, width: Int, height: Int, refreshHz: Float)
+        @JvmStatic private external fun nativeSecondarySurfaceDestroyed()
+        @JvmStatic private external fun nativeSecondaryVsync(frameTimeNs: Long)
 
     }
 }
