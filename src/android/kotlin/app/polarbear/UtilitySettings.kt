@@ -26,7 +26,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -37,6 +39,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -46,6 +49,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.polarbear.gaming.NavRow
 import app.polarbear.setup.PortalPalette
 import app.polarbear.setup.components.PortalGlyph
@@ -162,6 +168,38 @@ internal fun PortalSettingsContent(
                 palette = palette,
                 onChange = host::setLowLatencyAudioEnabled,
             )
+            SettingsDivider(palette)
+            val mediaAccess = rememberMediaListenerAccess()
+            WithInfo(
+                "Android media controls",
+                "Lets Linux media widgets and playerctl see and control what plays in Android apps. Portal only reads media sessions, not notifications.",
+                palette,
+            ) { button ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SettingsRowText(
+                        title = "Android media controls",
+                        subtitle = if (mediaAccess) {
+                            "Android players appear in Linux (MPRIS)"
+                        } else {
+                            "Grant notification access to control Android players from Linux"
+                        },
+                        palette = palette,
+                        modifier = Modifier.weight(1f).padding(end = 12.dp),
+                        badge = button,
+                    )
+                    QuietButton(
+                        text = if (mediaAccess) "Manage" else "Allow",
+                        palette = palette,
+                        accent = !mediaAccess,
+                        onClick = { AndroidMedia.openSettings(host) },
+                    )
+                }
+            }
         }
         SettingsSectionHeading("Keyboard", palette)
         SettingsGroup(palette) {
@@ -234,6 +272,21 @@ internal fun PortalSettingsContent(
         }
         ExternalDisplaySettings(host.portalDisplays, palette, settingsOpen, onDisplayMove)
     }
+}
+
+@Composable
+private fun rememberMediaListenerAccess(): Boolean {
+    val context = LocalContext.current
+    var resumes by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumes++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    return remember(context, resumes) { AndroidMedia.hasAccess(context) }
 }
 
 @Composable

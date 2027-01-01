@@ -93,6 +93,7 @@ internal object DesktopBridge {
             if (socket.peerCredentials.uid != Process.myUid()) return
             connection = socket
             ClipboardPictures.desktopStarted(context)
+            AndroidMedia.desktopStarted(context)
             AndroidApps.send()
             HomeWallpaper.ask()
             if (!sendWaiting().contains(APP_WINDOW)) main.post { AppWindows.desktopStarted() }
@@ -115,6 +116,7 @@ internal object DesktopBridge {
             main.post {
                 clearNotifications(context)
                 DesktopMedia.update(context, null, null)
+                AndroidMedia.desktopStopped()
                 TypingEngine.appInFront("")
                 ShellPanel.inFront(null)
             }
@@ -137,6 +139,7 @@ internal object DesktopBridge {
                 val art = decode(picture, DesktopMedia.ART_PIXELS)
                 main.post { DesktopMedia.update(context, player, art) }
             }
+            "android-media-command" -> main.post { AndroidMedia.command(message) }
             "apps" -> SessionEnds.appsOpen(context, message.optJSONArray("apps"))
             "linux-apps" -> LinuxApps.received(context, message)
             "linux-app-icon" -> LinuxApps.iconReceived(context, message, picture)

@@ -491,6 +491,7 @@ open class PortalActivity : GameActivity() {
         super.onResume()
         AppUpdateInstaller.onActivityResumed(this)
         HomeApp.refresh(this)
+        AndroidMedia.refresh(this)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) AppWindows.portalInFront(this)
         if (appWindow == null) desktopResumed()
     }

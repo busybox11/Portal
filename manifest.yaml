@@ -168,6 +168,14 @@ android:
           meta_data:
             - name: android.accessibilityservice
               resource: "@xml/keyboard_accessibility_service"
+        - name: app.polarbear.AndroidMediaListenerService
+          permission: android.permission.BIND_NOTIFICATION_LISTENER_SERVICE
+          label: "@string/media_listener_label"
+          enabled: true
+          exported: false
+          intent_filters:
+            - actions:
+                - android.service.notification.NotificationListenerService
       providers:
         # Pictures copied in Linux, for the Android app they are pasted into.
         - name: app.polarbear.ClipboardPictures
