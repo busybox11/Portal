@@ -25,6 +25,8 @@ android:
     # The version android-activity 0.6.1 is built for, and its base class.
     - "androidx.games:games-activity:4.4.0"
     - "androidx.appcompat:appcompat:1.7.0"
+    - "dev.rikka.shizuku:api:13.1.5"
+    - "dev.rikka.shizuku:provider:13.1.5"
   manifest:
     package: app.polarbear.portal
     # Newer than the target, for the activity's assetsPaths entry.
@@ -182,6 +184,12 @@ android:
           authorities: "${applicationId}.pictures"
           exported: false
           grant_uri_permissions: true
+        - name: rikka.shizuku.ShizukuProvider
+          authorities: "${applicationId}.shizuku"
+          multiprocess: false
+          enabled: true
+          exported: true
+          permission: android.permission.INTERACT_ACROSS_USERS_FULL
       meta_data:
         - name: com.samsung.android.dex.launchwidth
           value: 0

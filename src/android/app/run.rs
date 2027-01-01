@@ -267,6 +267,7 @@ fn resume_wayland(
     crate::android::guest::launch::set_display_paused(false);
     pipewire_standalone_aaudio::spawn_after_ready(android_app.clone());
     crate::android::backend::video_decode::spawn_after_ready();
+    crate::android::android_apps::spawn_bridge(android_app.clone());
     launch();
     // Spawn guest/audio workers first so they retain normal priority. Only
     // the NativeActivity event/render thread receives Android's foreground
@@ -427,6 +428,7 @@ fn resume_anland(
     crate::android::guest::launch::set_display_paused(false);
     pipewire_standalone_aaudio::spawn_after_ready(android_app.clone());
     crate::android::backend::video_decode::spawn_after_ready();
+    crate::android::android_apps::spawn_bridge(android_app.clone());
     if existing_session {
         // A normal Android resume must not call launch(): the tracked Plasma
         // process and KWin producer are still alive and reconnect through the

@@ -1,4 +1,5 @@
 pub mod core {
+    pub mod android_apps_protocol;
     pub mod android_input;
     pub mod android_integration;
     pub mod arch_shell;
@@ -75,6 +76,7 @@ pub mod core {
 #[cfg(target_os = "android")]
 mod android {
     pub mod accessibility;
+    pub mod android_apps;
     pub mod anland;
     pub mod app_update;
     pub mod battery;

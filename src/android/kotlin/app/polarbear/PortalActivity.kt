@@ -602,6 +602,8 @@ open class PortalActivity : GameActivity() {
         endExtendedDesktop()
         TouchControls.detach()
         FunctionKeyStrip.detach()
+        AndroidAppsBridge.setCaptureRawMouseWatch(false)
+        AndroidAppsBridge.shutdown()
         SessionService.endProcess(this)
         Process.killProcess(Process.myPid())
         super.onDestroy()

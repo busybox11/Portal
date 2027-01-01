@@ -548,6 +548,12 @@ pub fn launch() {
             );
         }
         extra_binds.extend(library_overlay_binds);
+        if let Ok(dir) = crate::android::android_apps::ensure_dirs() {
+            extra_binds.push(BindMount::new(
+                dir,
+                crate::core::android_apps_protocol::GUEST_DIR,
+            ));
+        }
         extra_binds.extend(crate::android::guest_procfs::session_binds());
         extra_binds.push(BindMount::new(
             runtime
