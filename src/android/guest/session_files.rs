@@ -266,6 +266,21 @@ const WL_COPY_BINARY: &[u8] = include_bytes!("../../../assets/guest-arm64/wl-cop
 
 const WL_PASTE_BINARY: &[u8] = include_bytes!("../../../assets/guest-arm64/wl-paste");
 
+/// Wayland client for zero-copy Android app windows
+/// (source: `assets/guest-arm64/portal-android-app.c`, protocol
+/// `src/core/android_apps_protocol.rs`).
+const ANDROID_APP_BINARY: &[u8] = include_bytes!("../../../assets/guest-arm64/portal-android-app");
+
+/// Syncs Android app `.desktop` entries and icons once the desktop starts.
+const ANDROID_APPS_SYNC_AUTOSTART: &str = concat!(
+    "[Desktop Entry]\n",
+    "Name=Portal Android Apps Sync\n",
+    "Type=Application\n",
+    "Exec=/usr/local/bin/portal-android-app sync-desktop\n",
+    "X-KDE-autostart-after=panel\n",
+    "NoDisplay=true\n",
+);
+
 /// Lets the `sudo` or `wheel` group (the desktop user) administer the system
 /// without a password, as `/etc/sudoers.d/portal-desktop` already does for sudo.
 const POLKIT_ADMIN_RULE: &str =
@@ -502,6 +517,13 @@ pub(super) fn sync_portal_runtime_assets(assets: &GuestAssets<'_>) {
     assets.text(
         "etc/xdg/plasmaparc",
         "[General]\nDefaultOutputDeviceOsd=false\n",
+    );
+    // Zero-copy Android app windows: the bridge socket arrives through the
+    // /tmp/portal-android-apps bind (launch.rs).
+    assets.binary("usr/local/bin/portal-android-app", ANDROID_APP_BINARY);
+    assets.text(
+        "etc/xdg/autostart/portal-android-apps-sync.desktop",
+        ANDROID_APPS_SYNC_AUTOSTART,
     );
     // Android turns the picture when the screen is rotated. KWin sees its own
     // output turn as well and would play a second turn after it.

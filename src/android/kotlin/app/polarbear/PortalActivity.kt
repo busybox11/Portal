@@ -578,6 +578,8 @@ open class PortalActivity : GameActivity() {
         Log.i(TAG, "Activity destroyed (finishing=$isFinishing); ending the process")
         TouchControls.detach()
         FunctionKeyStrip.detach()
+        AndroidAppsBridge.setCaptureRawMouseWatch(false)
+        AndroidAppsBridge.shutdown()
         SessionService.endProcess(this)
         Process.killProcess(Process.myPid())
         super.onDestroy()

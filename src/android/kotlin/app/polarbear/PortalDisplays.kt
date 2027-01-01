@@ -167,7 +167,9 @@ internal class PortalDisplays(private val host: PortalActivity) {
         val currentId = host.presentedDisplay?.displayId ?: activityId
         val intent = launchIntent()
         val displays = displayManager.displays.filter {
-            it.displayId == activityId || it.displayId == currentId || canMoveTo(it, intent) || canPresentOn(it)
+            !isPortalAppDisplay(it) && (
+                it.displayId == activityId || it.displayId == currentId || canMoveTo(it, intent) || canPresentOn(it)
+            )
         }.sortedBy { it.displayId }
         val names = displays.associateWith(::displayName)
         val nameCounts = names.values.groupingBy { it }.eachCount()
@@ -323,7 +325,12 @@ internal class PortalDisplays(private val host: PortalActivity) {
      */
     private fun canPresentOn(display: Display): Boolean =
         display.isValid && display.displayId != Display.DEFAULT_DISPLAY &&
+            !isPortalAppDisplay(display) &&
             display.flags and Display.FLAG_PRESENTATION != 0 && display.flags and Display.FLAG_PRIVATE == 0
+
+    /** Android-app windows run on Portal VirtualDisplays; those are not monitors. */
+    private fun isPortalAppDisplay(display: Display): Boolean =
+        display.name.startsWith("portal-aapp")
 
     private fun requestFullscreen(displayId: Int) {
         if (displayId == Display.DEFAULT_DISPLAY || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||

@@ -153,8 +153,14 @@ pub struct Provider {
     pub name: Option<String>,
     #[serde(rename(serialize = "android:authorities"))]
     pub authorities: Option<String>,
+    #[serde(rename(serialize = "android:multiprocess"))]
+    pub multiprocess: Option<bool>,
+    #[serde(rename(serialize = "android:enabled"))]
+    pub enabled: Option<bool>,
     #[serde(rename(serialize = "android:exported"))]
     pub exported: Option<bool>,
+    #[serde(rename(serialize = "android:permission"))]
+    pub permission: Option<String>,
     #[serde(rename(serialize = "android:grantUriPermissions"))]
     pub grant_uri_permissions: Option<bool>,
 }
